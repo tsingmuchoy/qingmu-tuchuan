@@ -105,6 +105,8 @@ public class MainActivity extends Activity {
     private CheckBox diskCacheCheck;
     private TextView dlFileTv;
     private ProgressBar dlBar;
+    /** v0.6.4：本轮队列逐文件失败/发布失败明细（文件名+具体原因），队列结束汇总里逐行列明 */
+    private final java.util.List<String> dlFailDetails = new ArrayList<>();
     private Button dlBtn;
 
     // 照片页 v0.3：自动回传 / 筛选 / 配对 / 删除 / 相机管理
@@ -253,6 +255,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         CrashLog.install(this); // v0.6.1：未捕获异常先落盘再交系统，下次启动回放进诊断 [CRASH]
+        Diag.init(this); // v0.6.4：诊断日志落盘——载入上次运行尾部接续显示，失败现场跨重启保留
         prefs = getSharedPreferences("guga_tuchuan", MODE_PRIVATE);
         thumbCache = new ThumbCache(this);
         DownloadRecord.init(this);
@@ -262,12 +265,13 @@ public class MainActivity extends Activity {
         pollHandler.postDelayed(pollTick, 2000); // v0.5.1 速览轮询兜底（Runnable 内自带页面/连接/忙碌门控）
         Diag.setListener(() -> runOnUiThread(this::refreshDiag));
         CrashLog.dumpPending(this); // v0.6.1：回放上次崩溃堆栈（STA 点按钮退出定性靠它）
-        Diag.log("清木图传 v0.6.3 启动（Z fc 已于 2026-10-14 真机实测通过：连接/profile/属性 Desc/LiveView 帧率/点按对焦/空闲保活/照片列表；v0.6.3 针对 Z 30 大卡列表性能：诊断定性 5505 个对象逐项识别约 55ms/项即约 7 分钟——本版改可视区按需识别 + 命令通道优先级让行 + ObjectInfo 跨会话缓存，待复测）");
+        Diag.log("清木图传 v0.6.4 启动（Z fc 已于 2026-10-14 真机实测通过：连接/profile/属性 Desc/LiveView 帧率/点按对焦/空闲保活/照片列表；但 2026-10-18 本人实测 v0.6.3 下载 9 张全部失败、列表正常，旧诊断纯内存缓冲重开即丢、失败阶段无日志留存——本版诊断改落盘保留 + 下载全链审计加固：续拉被拒整传重试修复/队列会话自愈/发布与传输分开成败/事务前残包排空/本地写盘失败分流，Z fc 下载状态为审计加固待复测）");
         // v0.5 在线更新：启动自动检查一次（延迟避开首帧；静默口径——失败只记 [UPDATE] 诊断不打扰）
         new Handler(Looper.getMainLooper()).postDelayed(() -> checkUpdate(false), 1500);
         DownloadService.listener = new DownloadService.Listener() {
             @Override public void onJobStart(int index, int total, DownloadService.Job job) {
                 runOnUiThread(() -> {
+                    if (index == 1) dlFailDetails.clear(); // 新一轮队列，明细重新收集
                     dlFileTv.setText("下载 " + index + "/" + total + "：" + job.filename);
                     dlBar.setProgress(0);
                 });
@@ -281,14 +285,31 @@ public class MainActivity extends Activity {
             @Override public void onJobDone(DownloadService.Job job, boolean ok, String error) {
                 runOnUiThread(() -> {
                     markDownloaded(job.filename, ok);
-                    if (!ok) Toast.makeText(MainActivity.this, job.filename + " 失败：" + error, Toast.LENGTH_SHORT).show();
+                    if (!ok) {
+                        dlFailDetails.add(job.filename + "：" + error);
+                        Toast.makeText(MainActivity.this, job.filename + " 失败：" + error, Toast.LENGTH_LONG).show();
+                    } else if (error != null) {
+                        // v0.6.4：ok 且带 error = 文件已下载、但存入相册失败（发布与传输分开成败）
+                        dlFailDetails.add(job.filename + "：" + error);
+                        Toast.makeText(MainActivity.this, job.filename + "：" + error, Toast.LENGTH_LONG).show();
+                    }
                 });
             }
-            @Override public void onQueueDone(int okCount, int failCount) {
+            @Override public void onQueueDone(int okCount, int failCount, int publishFailCount) {
                 runOnUiThread(() -> {
-                    dlFileTv.setText("下载结束：成功 " + okCount + "，失败 " + failCount);
+                    String s = "下载结束：成功 " + okCount + "，失败 " + failCount
+                            + (publishFailCount > 0
+                               ? "，另有 " + publishFailCount + " 个已下载但存入相册失败（文件保留在 App 目录）" : "");
+                    // v0.6.4：汇总区逐文件列明失败原因，不只报总数
+                    if (!dlFailDetails.isEmpty()) {
+                        StringBuilder sb = new StringBuilder(s).append("｜明细：");
+                        for (String d : dlFailDetails) sb.append("\n· ").append(d);
+                        dlFileTv.setText(sb.toString());
+                    } else {
+                        dlFileTv.setText(s);
+                    }
                     dlBar.setProgress(0);
-                    Toast.makeText(MainActivity.this, "下载结束：成功 " + okCount + "，失败 " + failCount, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, s, Toast.LENGTH_LONG).show();
                 });
             }
         };
@@ -427,7 +448,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.setMargins(dp(8), 0, 0, 0);
         titleRow.addView(title, tlp);
-        TextView ver = txt("v0.6.3", 11, Ui.TEXT_DIM, false);
+        TextView ver = txt("v0.6.4", 11, Ui.TEXT_DIM, false);
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         vlp.setMargins(dp(8), dp(6), 0, 0);

@@ -635,6 +635,7 @@ public class PtpIpClient {
             for (int i = 0; i < n; i++) Le.put32(req, 18 + 4 * i, params[i]);
             String opName = "0x" + Integer.toHexString(opCode);
             try {
+                drainStalePackets(opName, tid); // v0.6.4：事务边界流同步自检（正常时必为零残包）
                 writeAll(cmdOut, req);
                 if (dataOut != null) sendDataPhase(tid, dataOut);
                 // 数据阶段 + 响应
@@ -681,6 +682,12 @@ public class PtpIpClient {
             } catch (PtpException e) {
                 cmdBusy = false;
                 throw e;
+            } catch (SinkWriteIOException e) {
+                // v0.6.4：本地写盘失败（DataSink 写出端）——相机与通道无罪，不判死、不走重连，
+                // 换专用码上抛，避免旧实现把存储写满误诊为命令通道 IO 断裂、整队文件陪葬一次重连
+                cmdBusy = false;
+                Diag.op("PTP", opName + " tid=" + tid + " 本地写盘失败（连接未判死）：" + e.getCause());
+                throw new PtpException("本地写盘失败：" + e.getCause(), RC_LOCAL_WRITE_FAIL);
             } catch (IOException e) {
                 cmdBusy = false;
                 lastIoDetail = e.getClass().getSimpleName() + "：" + e.getMessage();
@@ -690,6 +697,25 @@ public class PtpIpClient {
             }
         } finally {
             gateRelease();
+        }
+    }
+
+    /**
+     * v0.6.4 事务边界流同步自检：正常时命令通道在事务之间不应有任何残包（上一事务
+     * 以 Response 终结后，相机不会再为该事务发包）。若发现残包（迟到数据/相机异常
+     * 多发），按包头读满逐个丢弃并记 [PTP]——否则残包会被下一事务误读为它自己的
+     * 数据阶段，造成流失步、后续事务连环错位（「一个坏全队坏」的毒化路径之一）。
+     * 排空读超时/出错说明流已不可信：抛 IOException 交 transact 既有判死+重连路径。
+     */
+    private void drainStalePackets(String opName, int tid) throws IOException {
+        if (cmdIn.available() <= 0) return;
+        int dropped = 0;
+        while (cmdIn.available() > 0) {
+            Packet p = readPacket(cmdIn);
+            dropped++;
+            Diag.op("PTP", opName + " tid=" + tid + " 事务前发现残包 type=" + p.type
+                    + " len=" + (p.payload.length + 8) + "，已丢弃（流失步自愈，第 " + dropped + " 个）");
+            if (dropped > 64) throw new IOException("事务前残包过多（>64 个），流已不可信");
         }
     }
 
@@ -1161,6 +1187,15 @@ public class PtpIpClient {
 
     /** 下载续传事件超限（非 IO 断裂、非相机拒绝）：上层据此给中文失败结论，.part 保留待下次续 */
     public static final int RC_RESUME_EXHAUSTED = -6;
+    /** v0.6.4：GetPartialObject 被相机以响应码拒绝（原始 rc 在 message 里）——区别于整流失败，上层据此删 .part 整传重试 */
+    public static final int RC_PARTIAL_REJECTED = -7;
+    /** v0.6.4：本地写盘失败（DataSink 写出 IOException，多为手机存储空间不足）——与相机连接无关，绝不判死连接 */
+    public static final int RC_LOCAL_WRITE_FAIL = -8;
+
+    /** DataSink 写盘专用异常：把「本地落盘失败」与「相机通道 IO 断裂」在 transact 内分开处置 */
+    static class SinkWriteIOException extends IOException {
+        SinkWriteIOException(Throwable t) { super(t); }
+    }
     /** 下载期读超时（无字节停顿口径，socket SO_TIMEOUT：每次读到数据重新计，不是总时长） */
     private static final int DL_STALL_TIMEOUT_MS = 20000;
     private static final int DL_MAX_RESUME_EVENTS = 40;
@@ -1174,7 +1209,12 @@ public class PtpIpClient {
         }
         public void onTotal(long total) { declared = total; }
         public void onData(byte[] buf, int off, int len) throws IOException {
-            out.write(buf, off, len);
+            try {
+                out.write(buf, off, len);
+            } catch (IOException e) {
+                // v0.6.4：写出端是本地文件——包成专用异常，让 transact 与相机通道 IO 断裂分开处置
+                throw new SinkWriteIOException(e);
+            }
             count += len;
             if (progress != null) progress.onProgress(base + count);
         }
@@ -1240,7 +1280,20 @@ public class PtpIpClient {
                 }
                 int want = expected > 0 ? (int) Math.min(chunk, expected - offset) : chunk;
                 StreamCounter sink = new StreamCounter(out, progress, offset);
-                transact(OP_GET_PARTIAL_OBJECT, new int[]{handle, (int) offset, want}, sink);
+                try {
+                    transact(OP_GET_PARTIAL_OBJECT, new int[]{handle, (int) offset, want}, sink);
+                } catch (PtpException e) {
+                    // v0.6.4：Partial 被相机以响应码拒绝（如不支持/状态不许）——包装成专用码上抛，
+                    // 让上层能把「整流本身失败」与「续拉被拒」分开：后者应删 .part 整传重试，
+                    // 而不是（旧行为）连同整流失败一起笼统报「相机返回错误」直接判死该文件
+                    if (e.responseCode > 0) {
+                        Diag.op("DL", "GetPartialObject 被相机拒绝 rc=0x" + Integer.toHexString(e.responseCode)
+                                + " @offset=" + offset + "，交上层降级整文件重下");
+                        throw new PtpException("GetPartialObject 被拒 rc=0x"
+                                + Integer.toHexString(e.responseCode), RC_PARTIAL_REJECTED);
+                    }
+                    throw e;
+                }
                 long got = sink.count;
                 if (got <= 0) {
                     zeroStreak++;
