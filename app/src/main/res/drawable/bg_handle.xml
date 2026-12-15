@@ -2,5 +2,5 @@
 <!-- 面板拖拽把手：深灰小圆条（v0.5） -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <corners android:radius="999dp" />
-    <solid android:color="#2A2A2A" />
+    <solid android:color="?attr/qmStroke" />
 </shape>

@@ -81,7 +81,7 @@ public class DownloadService extends Service {
     }
 
     private static final List<Job> QUEUE = new ArrayList<>();
-    private static final Set<String> PENDING = new HashSet<>();
+    private static final Set<TransferQueueKey> PENDING = new HashSet<>();
     private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
     public static volatile Listener listener;
     private static final String CHANNEL = "guga_dl";
@@ -89,31 +89,44 @@ public class DownloadService extends Service {
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
     private int latestStartId;
 
-    public static void enqueue(Context ctx, List<Job> jobs) {
+    public static int enqueue(Context ctx, List<Job> jobs) {
         List<Job> added = new ArrayList<>();
         synchronized (QUEUE) {
             synchronized (PENDING) {
                 for (Job job : jobs) {
-                    if (PENDING.add(job.filename)) added.add(job);
+                    if (PENDING.add(new TransferQueueKey(job.client, job.handle))) added.add(job);
                 }
             }
-            if (added.isEmpty()) return;
+            if (added.isEmpty()) return 0;
             QUEUE.addAll(added);
             try {
                 Intent i = new Intent(ctx, DownloadService.class);
                 ctx.startForegroundService(i);
             } catch (RuntimeException e) {
                 QUEUE.removeAll(added);
-                synchronized (PENDING) { for (Job job : added) PENDING.remove(job.filename); }
+                synchronized (PENDING) { for (Job job : added) PENDING.remove(new TransferQueueKey(job.client, job.handle)); }
                 throw e;
             }
         }
         Diag.op("DL", "入队 " + added.size() + " 个文件");
+        return added.size();
     }
 
     /** 该文件名是否已在下载队列/正在下载（v0.3 自动回传去重用） */
-    public static boolean hasPending(String filename) {
-        synchronized (PENDING) { return filename != null && PENDING.contains(filename); }
+    public static boolean hasPending(PtpIpClient client, int handle) {
+        synchronized (PENDING) { return client != null && PENDING.contains(new TransferQueueKey(client, handle)); }
+    }
+
+    static void cancelQueued(PtpIpClient session) {
+        synchronized (QUEUE) {
+            java.util.Iterator<Job> i = QUEUE.iterator();
+            while (i.hasNext()) {
+                Job job = i.next();
+                if (job.client != session) continue;
+                i.remove();
+                synchronized (PENDING) { PENDING.remove(new TransferQueueKey(job.client, job.handle)); }
+            }
+        }
     }
 
     public static boolean isRunning() { return RUNNING.get(); }
@@ -223,11 +236,11 @@ public class DownloadService extends Service {
                 } finally {
                     if (wl != null && wl.isHeld()) wl.release();
                 }
+                synchronized (PENDING) { PENDING.remove(new TransferQueueKey(job.client, job.handle)); }
                 if (l != null) {
                     if (jobPubFail) l.onJobDone(job, true, err);
                     else l.onJobDone(job, jobOk, err);
                 }
-                synchronized (PENDING) { PENDING.remove(job.filename); }
             }
         } finally {
             Listener l = listener;

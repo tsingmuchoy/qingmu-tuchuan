@@ -33,6 +33,11 @@ final class GallerySelection {
         return result;
     }
 
+    static String pairKey(PhotoItem p) {
+        if (!actionable(p) || p.info.captureDate == null || p.info.captureDate.length() < 15) return null;
+        return p.info.storageId + "/" + p.info.parent + "/" + p.info.captureDate + "/" + p.baseName();
+    }
+
     static boolean matchesCamera(PhotoItem item, PtpIpClient.ObjectInfo fresh) {
         if (!actionable(item) || fresh == null || fresh.format == 0x3001) return false;
         PtpIpClient.ObjectInfo expected = item.info;

@@ -1097,6 +1097,10 @@ public class PtpIpClient {
      *  ③ 再失败降级标准 InitiateCapture(0x100E, storage=0, format=0)。
      * DeviceBusy 时先 WaitBusy(3000) 再整轮重试一次。返回最终响应码。
      */
+    int standardCapture() {
+        return nikonOp(OP_INITIATE_CAPTURE, new int[]{0, 0}, "InitiateCapture");
+    }
+
     public int nikonCapture() {
         for (int round = 0; round < 2; round++) {
             int rc = nikonOp(NK_CAPTURE_TO_MEDIA, new int[]{0xFFFFFFFE, 0}, "CaptureRecInMedia(2参)");

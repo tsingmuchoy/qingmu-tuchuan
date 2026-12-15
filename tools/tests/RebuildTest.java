@@ -135,6 +135,43 @@ public final class RebuildTest {
         return i;
     }
     public static void main(String[] args) throws Exception {
+        CameraFlow flow = new CameraFlow();
+        long first = flow.start();
+        check(first != 0 && flow.start() == 0 && flow.claim(first) && !flow.claim(first),
+                "double-tap and duplicate Wi-Fi callbacks produce exactly one handshake");
+        flow.cancel();
+        long second = flow.start();
+        flow.finish(first);
+        check(flow.busy() && !flow.current(first) && flow.claim(second),
+                "cancelled task cannot finish a newer connection");
+        flow.finish(second);
+        check(!flow.busy(), "active attempt releases buttons");
+
+        Object cameraA = new Object(), cameraB = new Object();
+        check(new TransferQueueKey(cameraA, 10).equals(new TransferQueueKey(cameraA, 10)), "duplicate object blocked");
+        check(!new TransferQueueKey(cameraA, 10).equals(new TransferQueueKey(cameraA, 11)), "same name on different handles unstuck");
+        check(!new TransferQueueKey(cameraA, 10).equals(new TransferQueueKey(cameraB, 10)), "stale queue does not block new camera");
+
+        DeviceInfo zfc = new DeviceInfo();
+        zfc.manufacturer = "Nikon";
+        zfc.model = "Z fc";
+        zfc.operationsSupported.addAll(Arrays.asList(OP_GET_OBJECT_HANDLES, OP_GET_OBJECT_INFO,
+                OP_GET_OBJECT, OP_GET_DEVICE_PROP_DESC, OP_SET_DEVICE_PROP_VALUE));
+        CameraCapabilities z = new CameraCapabilities(zfc, CameraProfile.Z_FC);
+        check(z.files && z.props && z.watch && z.writeProps, "known Nikon tolerates incomplete vendor list");
+        DeviceInfo coolpix = new DeviceInfo();
+        coolpix.manufacturer = "NIKON";
+        coolpix.model = "COOLPIX";
+        coolpix.operationsSupported.addAll(Arrays.asList(OP_GET_OBJECT_HANDLES, OP_GET_OBJECT_INFO, OP_GET_OBJECT));
+        CameraCapabilities cp = new CameraCapabilities(coolpix, CameraProfile.COOLPIX_WIFI);
+        check(cp.files && !cp.watch && !cp.writeProps, "import-only camera not offered unsupported controls");
+        DeviceInfo generic = new DeviceInfo();
+        generic.manufacturer = "Other Brand";
+        generic.operationsSupported.addAll(Arrays.asList(OP_GET_OBJECT_HANDLES, OP_GET_OBJECT_INFO, OP_GET_OBJECT,
+                NK_START_LIVE_VIEW, NK_GET_LIVE_VIEW_IMG, NK_END_LIVE_VIEW, OP_INITIATE_CAPTURE));
+        CameraCapabilities normal = new CameraCapabilities(generic, CameraProfile.DEFAULT);
+        check(normal.files && normal.shutter && !normal.watch && !normal.focus,
+                "unknown camera uses standard PTP only even on overlapping vendor codes");
         PhotoItem jpg = new PhotoItem(1, file("DSC_0001.JPG", "20261214T120000"));
         PhotoItem raw = new PhotoItem(2, file("DSC_0001.NEF", "20261214T120000"));
         PhotoItem pending = new PhotoItem(3, file("DSC_0002.JPG", "20261214T120001"));
@@ -145,6 +182,9 @@ public final class RebuildTest {
         GallerySelection.prune(items, p -> p.kind() == PhotoItem.Kind.NEF);
         check(GallerySelection.selected(items, p -> true).isEmpty(), "hidden selection cannot enter batch");
         ObjectInfo replacement = file(jpg.filename(), "20261215T120000");
+        check(GallerySelection.pairKey(jpg).equals(GallerySelection.pairKey(raw)), "paired photo shares timestamp and folder");
+        check(!GallerySelection.pairKey(jpg).equals(GallerySelection.pairKey(new PhotoItem(6, replacement))),
+                "same name on another day never paired");
         check(!GallerySelection.matchesCamera(jpg, replacement), "reused handle cannot target prior item");
         String same = TransferFiles.key("aa", "card A", 1, jpg.info, "link 1");
         check(same.equals(TransferFiles.key("aa", "card A", 1, jpg.info, "link 2")), "reconnect resume identity");
@@ -193,6 +233,6 @@ public final class RebuildTest {
             client.disconnect();
             check(camera.failure == null, "test camera healthy");
         }
-        System.out.println("PASS: event-only loss, continuous JPEG frames, ISO write/readback, command reconnect + byte-exact resume, selection, cache, export and collision handling.");
+        System.out.println("PASS: duplicate/cancel lifecycle, camera capabilities, queue identity, event-only loss, continuous JPEG frames, ISO write/readback, command reconnect + byte-exact resume, selection, cache, export and collision handling.");
     }
 }

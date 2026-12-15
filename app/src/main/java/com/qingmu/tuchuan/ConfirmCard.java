@@ -25,6 +25,7 @@ import android.widget.Toast;
  * 回调在 UI 线程触发；重活由调用方自己丢后台线程。
  */
 public class ConfirmCard {
+    private final Ui.Palette ui;
 
     public interface OnConfirm { void onConfirm(); }
 
@@ -57,6 +58,7 @@ public class ConfirmCard {
     };
 
     public ConfirmCard(Activity act, FrameLayout parent) {
+        ui = new Ui.Palette(act);
         this.act = act;
         overlay = new FrameLayout(act);
         overlay.setBackgroundColor(0xB3000000);
@@ -73,13 +75,13 @@ public class ConfirmCard {
 
         titleTv = new TextView(act);
         titleTv.setTextSize(16);
-        titleTv.setTextColor(Ui.TEXT);
+        titleTv.setTextColor(ui.TEXT);
         titleTv.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         card.addView(titleTv);
 
         bodyTv = new TextView(act);
         bodyTv.setTextSize(13);
-        bodyTv.setTextColor(Ui.TEXT_DIM);
+        bodyTv.setTextColor(ui.TEXT_DIM);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.setMargins(0, dp(8), 0, 0);
@@ -88,7 +90,7 @@ public class ConfirmCard {
         holdBar = new ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal);
         holdBar.setMax(1000);
         holdBar.setProgress(0);
-        holdBar.setProgressTintList(ColorStateList.valueOf(Ui.ERR));
+        holdBar.setProgressTintList(ColorStateList.valueOf(ui.ERR));
         holdBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -153,10 +155,10 @@ public class ConfirmCard {
         b.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         if (primary) {
             b.setBackground(act.getDrawable(R.drawable.bg_btn_primary));
-            b.setTextColor(Ui.ACCENT_TX);
+            b.setTextColor(ui.ACCENT_TX);
         } else {
             b.setBackground(act.getDrawable(R.drawable.bg_btn_ghost));
-            b.setTextColor(Ui.TEXT);
+            b.setTextColor(ui.TEXT);
         }
         return b;
     }
@@ -165,10 +167,10 @@ public class ConfirmCard {
     private void styleConfirm(boolean danger) {
         if (danger) {
             confirmBtn.setBackground(act.getDrawable(R.drawable.bg_btn_ghost));
-            confirmBtn.setTextColor(Ui.ERR);
+            confirmBtn.setTextColor(ui.ERR);
         } else {
             confirmBtn.setBackground(act.getDrawable(R.drawable.bg_btn_primary));
-            confirmBtn.setTextColor(Ui.ACCENT_TX);
+            confirmBtn.setTextColor(ui.ACCENT_TX);
         }
     }
 

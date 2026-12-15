@@ -1,85 +1,57 @@
 #!/usr/bin/env python3
-# 生成清木图传启动器前景 ic_launcher_foreground.xml —— 点阵相机（用户选定稿）。
-# 纯黑底由 ic_launcher_background 提供；前景为统一栅格上的圆点矩阵：
-#   白点阵勾勒机身轮廓（双线边带）、黄点阵实心镜头盘 + 白点环、
-#   右上黄点方块（闪光/取景窗区）、机顶零星黄点（拨盘/热靴）。
-# 设计稿：~/workspace/imagine_media/media-generation-square-app-icon-artwork-center-0-31ab8546....webp
-import math, os
+"""Regenerate black rainbow-aperture launcher vectors and the matching SVG."""
+from pathlib import Path
+from math import sqrt, cos, sin, pi
+from xml.sax.saxutils import quoteattr
+ROOT = Path(__file__).resolve().parents[1]
+RES = ROOT / "app/src/main/res"
+ANDROID = "http://schemas.android.com/apk/res/android"
+# The original B blade lines extend from the vertices of the center hexagon
+# along tangents to the original outer circle. Color the existing sectors.
+P=(54,43.6); V=(16.8,-10.4); C=54; R=26
+x,y=P[0]-C,P[1]-C; a=V[0]**2+V[1]**2; b=2*(x*V[0]+y*V[1]); c=x*x+y*y-R*R
+t=(-b+sqrt(b*b-4*a*c))/(2*a)
+E=(P[0]+t*V[0],P[1]+t*V[1])
+def rotate(p,j):
+    q=j*pi/3; x,y=p[0]-C,p[1]-C
+    return C+x*cos(q)-y*sin(q),C+x*sin(q)+y*cos(q)
+def pt(p): return f'{p[0]:.4f} {p[1]:.4f}'
+colors=['#FF5363','#FF963F','#FFE152','#4DDE83','#4AA8FF','#AF75F5']
+parts=[(f'M54 54 L{pt(rotate(P,j-1))} L{pt(rotate(E,j-1))} A26 26 0 0 1 {pt(rotate(E,j))} L{pt(rotate(P,j))} Z',color) for j,color in enumerate(colors)]
+open_path='M54 43 L63.5 48.5 V59.5 L54 65 L44.5 59.5 V48.5 Z'
+line_path=' '.join(f'M{pt(rotate((P[0]-6,P[1]+3.7),j))} L{pt(rotate(E,j))}' for j in range(6))
 
-VIEW = 108.0          # viewport 108x108
-COLS = ROWS = 30      # 栅格 30x30
-STEP = VIEW / COLS    # 3.6
-R = 1.3               # 点半径（点径 2.6，约 0.72 倍间距，同设计稿）
-WHITE = "#FFFFFF"
-YELLOW = "#FFDE00"    # 尼康黄（工程主色）
+def vector(mono=False):
+    paths=[]
+    for j,(d,color) in enumerate(parts):
+        if mono:
+            # Same leaves with transparent negative space, so no black path is tinted by the launcher.
+            midpoint=rotate((57.1,36.6),j)
+            def inner(p): return tuple(m+(q-m)*.89 for q,m in zip(p,midpoint))
+            u,v=rotate(P,j-1),rotate(P,j)
+            e,f=rotate(E,j-1),rotate(E,j)
+            d=f'M{pt(inner(u))} L{pt(inner(e))} A23.14 23.14 0 0 1 {pt(inner(f))} L{pt(inner(v))} Z'
+            color="#FFFFFF"
+        paths.append(f'    <path android:fillColor="{color}" android:pathData={quoteattr(d)} />')
+    if not mono:
+        paths.append(f'    <path android:fillColor="#00000000" android:strokeColor="#000000" android:strokeWidth="2.8" android:pathData={quoteattr(line_path)} />')
+        paths.append(f'    <path android:fillColor="#000000" android:pathData={quoteattr(open_path)} />')
+    return (f'<vector xmlns:android="{ANDROID}" android:width="108dp" android:height="108dp"\n'
+            '    android:viewportWidth="108" android:viewportHeight="108">\n'
+            + '\n'.join(paths) + '\n</vector>\n')
 
-def center(g):
-    return STEP / 2 + g * STEP
+def main():
+    (RES / "drawable/ic_launcher_foreground.xml").write_text(vector(),encoding="utf-8")
+    (RES / "drawable/ic_launcher_monochrome.xml").write_text(vector(True),encoding="utf-8")
+    (RES / "values/ic_launcher_background.xml").write_text(
+        '<resources><color name="ic_launcher_background">#000000</color></resources>\n',
+        encoding="utf-8")
+    mark='\n'.join(f'<path fill="{col}" d="{d}"/>' for d,col in parts)
+    mark+=f'\n<path d="{line_path}" fill="none" stroke="#000000" stroke-width="2.8"/><path d="{open_path}" fill="#000000"/>'
+    svg=(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72" role="img" aria-label="清木图传 / 六色光孔">\n'
+        '<rect x="18" y="18" width="72" height="72" rx="16.5" fill="#000000"/>\n'
+        + mark + '\n</svg>\n')
+    (ROOT / "docs/branding/qingmu-launcher.svg").write_text(svg,encoding="utf-8")
 
-# ---- 形状判定（格坐标，距离以格为单位） ----
-def body_sd(gx, gy):
-    # 圆角矩形 SDF：机身 x[5,25] y[8,21]，角半径 2 格
-    cx, cy, hx, hy, r = 15.0, 14.5, 10.0, 6.5, 2.0
-    qx = abs(gx - cx) - (hx - r)
-    qy = abs(gy - cy) - (hy - r)
-    ox, oy = max(qx, 0.0), max(qy, 0.0)
-    return math.hypot(ox, oy) + min(max(qx, qy), 0.0) - r
-
-yellow = set()
-white = set()
-
-# 机顶黄点簇（拨盘/按钮）与右上热靴黄点
-for p in [(8,5),(9,5),(8,6),(9,6),(10,6),      # 左簇
-          (12,5),(13,5),(12,6),(13,6),          # 中簇
-          (23,5),(23,6)]:                       # 右上
-    yellow.add(p)
-# 右上黄点方块（闪光/取景窗区）4x4
-for gx in range(20, 24):
-    for gy in range(11, 15):
-        yellow.add((gx, gy))
-# 镜头黄盘：中心 (15,15)，半径 3.4 格实心
-for gx in range(COLS):
-    for gy in range(ROWS):
-        if math.hypot(gx - 15, gy - 15) <= 3.4:
-            yellow.add((gx, gy))
-
-# 机身轮廓白点带（|sd|<=1.05，双线宽）
-for gx in range(COLS):
-    for gy in range(ROWS):
-        if abs(body_sd(gx, gy)) <= 1.05:
-            white.add((gx, gy))
-# 镜头外圈白点环：3.9 <= dist <= 5.0
-for gx in range(COLS):
-    for gy in range(ROWS):
-        d = math.hypot(gx - 15, gy - 15)
-        if 3.9 <= d <= 5.0:
-            white.add((gx, gy))
-
-white -= yellow  # 黄点优先，避免同格双色
-
-def circles(points):
-    parts = []
-    for gx, gy in sorted(points, key=lambda p: (p[1], p[0])):
-        cx, cy = center(gx), center(gy)
-        parts.append("M%.2f,%.2f a%.2f,%.2f 0 1,0 %.2f,0 a%.2f,%.2f 0 1,0 -%.2f,0 Z"
-                     % (cx - R, cy, R, R, 2 * R, R, R, 2 * R))
-    return " ".join(parts)
-
-xml = """<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <!-- 清木图传启动器前景（定稿：点阵相机）：纯黑底由 ic_launcher_background 提供。
-         白点阵机身轮廓（双线边带）/ 黄点阵实心镜头盘 + 白点外环 / 右上黄点方块 / 机顶黄点簇。
-         本文件由 tools/gen_launcher_icon.py 按 30x30 栅格生成（白点 %d、黄点 %d），勿手改。 -->
-
-    <path android:fillColor="%s" android:pathData="%s" />
-    <path android:fillColor="%s" android:pathData="%s" />
-</vector>
-""" % (len(white), len(yellow), WHITE, circles(white), YELLOW, circles(yellow))
-
-out = os.path.join(os.path.dirname(__file__), "..",
-                   "app/src/main/res/drawable/ic_launcher_foreground.xml")
-with open(os.path.normpath(out), "w", encoding="utf-8") as f:
-    f.write(xml)
-print("white dots:", len(white), "yellow dots:", len(yellow), "total:", len(white) + len(yellow))
-print("written:", os.path.normpath(out))
+if __name__ == "__main__":
+    main()

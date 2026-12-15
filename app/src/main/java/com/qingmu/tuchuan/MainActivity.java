@@ -80,6 +80,13 @@ public class MainActivity extends Activity {
     /** v0.6.3：按需识别专用单线程（逐项取 ObjectInfo，经命令通道优先级门让行，不占 bg） */
     private final ExecutorService infoExec = Executors.newSingleThreadExecutor(guardedThreads("qingmu-info"));
     private SharedPreferences prefs;
+    private final CameraFlow connectionFlow = new CameraFlow();
+    private final CameraFlow galleryFlow = new CameraFlow();
+    private volatile boolean uiClosed;
+    private boolean monitorResuming;
+    private volatile boolean visibleToUser;
+    private Button galleryRefresh, retryTransfers;
+    private final List<DownloadService.Job> failedTransferJobs = new ArrayList<>();
     private ThumbCache thumbCache;
 
     // 头部/页签
@@ -199,7 +206,7 @@ public class MainActivity extends Activity {
     private final Handler pollHandler = new Handler(Looper.getMainLooper());
     private final Runnable pollTick = new Runnable() {
         @Override public void run() {
-            if (currentPage == 2 && remote != null && AppState.get().sessionReady()
+            if (visibleToUser && currentPage == 2 && remote != null && AppState.get().sessionReady()
                     && !remote.isCommandBusy()) {
                 remote.pollQuickProps();
             }
@@ -257,20 +264,33 @@ public class MainActivity extends Activity {
     private boolean updatePromptSuppressed = false; // 「以后再说」：本会话自动检查不再弹
     private boolean installLaunched = false;
 
+    private Ui.Palette ui;
+    private boolean glassTheme;
+
     @Override protected void onCreate(Bundle savedInstanceState) {
+        String selectedTheme = Ui.chosen(this);
+        setTheme(Ui.themeResource(selectedTheme));
         super.onCreate(savedInstanceState);
+        ui = new Ui.Palette(this);
+        glassTheme = "glass".equals(selectedTheme);
         CrashLog.install(this); // v0.6.1：未捕获异常先落盘再交系统，下次启动回放进诊断 [CRASH]
         Diag.init(this); // v0.6.4：诊断日志落盘——载入上次运行尾部接续显示，失败现场跨重启保留
         prefs = getSharedPreferences("guga_tuchuan", MODE_PRIVATE);
         thumbCache = new ThumbCache(this);
         DownloadRecord.init(this);
         InfoCache.init(this); // v0.6.3：ObjectInfo 跨会话缓存（大卡列表按需识别的命中来源）
-        AppState.get().wifi = new CameraWifi(this);
+        if (AppState.get().wifi == null) AppState.get().wifi = new CameraWifi(this);
         buildUi();
+        if (AppState.get().sessionReady() && AppState.get().deviceInfo != null) {
+            installRemote(AppState.get(), AppState.get().client);
+            applyAutoSettings();
+        }
+        restoreConnectedHeader();
+        if (!AppState.get().photos.isEmpty()) { rebuildDisplay(); updateSelInfo(); }
         pollHandler.postDelayed(pollTick, 2000); // v0.5.1 速览轮询兜底（Runnable 内自带页面/连接/忙碌门控）
         Diag.setListener(() -> runOnUiThread(this::refreshDiag));
         CrashLog.dumpPending(this); // v0.6.1：回放上次崩溃堆栈（STA 点按钮退出定性靠它）
-        Diag.log("清木图传 v0.6.4 启动（Z fc 已于 2026-10-14 真机实测通过：连接/profile/属性 Desc/LiveView 帧率/点按对焦/空闲保活/照片列表；但 2026-10-18 本人实测 v0.6.3 下载 9 张全部失败、列表正常，旧诊断纯内存缓冲重开即丢、失败阶段无日志留存——本版诊断改落盘保留 + 下载全链审计加固：续拉被拒整传重试修复/队列会话自愈/发布与传输分开成败/事务前残包排空/本地写盘失败分流，Z fc 下载状态为审计加固待复测）");
+        Diag.log("清木图传 v" + Updater.currentVersion(this) + " 启动");
         // v0.5 在线更新：启动自动检查一次（延迟避开首帧；静默口径——失败只记 [UPDATE] 诊断不打扰）
         new Handler(Looper.getMainLooper()).postDelayed(() -> checkUpdate(false), 1500);
         DownloadService.listener = new DownloadService.Listener() {
@@ -278,26 +298,31 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (AppState.get().client != job.client || !job.client.isConnected()) return;
                     setCapsule(true, "相机已重连");
-                    setStatus("相机已重连，继续下载", Ui.OK);
+                    setStatus("相机已重连，继续下载", ui.OK);
                     refreshRemoteEnabled();
                 });
             }
             @Override public void onJobStart(int index, int total, DownloadService.Job job) {
                 runOnUiThread(() -> {
-                    if (index == 1) dlFailDetails.clear(); // 新一轮队列，明细重新收集
+                    if (uiClosed || AppState.get().client != job.client) return;
+                    if (index == 1) { dlFailDetails.clear(); failedTransferJobs.clear(); updateRetryTransfers(); }
                     dlFileTv.setText("下载 " + index + "/" + total + "：" + job.filename);
                     dlBar.setProgress(0);
                 });
             }
             @Override public void onProgress(DownloadService.Job job, long fileDone) {
                 runOnUiThread(() -> {
+                    if (uiClosed || AppState.get().client != job.client) return;
                     if (job.size > 0) dlBar.setProgress((int) (fileDone * 100 / job.size));
                     dlFileTv.setText(job.filename + "  " + PhotoItem.fmtSize(fileDone) + "/" + PhotoItem.fmtSize(job.size));
                 });
             }
             @Override public void onJobDone(DownloadService.Job job, boolean ok, String error) {
                 runOnUiThread(() -> {
+                    if (uiClosed || AppState.get().client != job.client) return;
                     markDownloaded(job, ok && error == null);
+                    if ((!ok || error != null) && AppState.get().client == job.client) failedTransferJobs.add(job);
+                    updateRetryTransfers();
                     if (!ok) {
                         dlFailDetails.add(job.filename + "：" + error);
                         Toast.makeText(MainActivity.this, job.filename + " 失败：" + error, Toast.LENGTH_LONG).show();
@@ -345,6 +370,13 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        visibleToUser = true;
+        if (remote != null && currentPage == 2) {
+            remote.setPreviewVisible(true);
+            if (monitorResuming && AppState.get().sessionReady()) remote.startLiveView();
+        }
+        monitorResuming = false;
+        if (currentPage == 1) enqueueInfoAroundVisible();
         refreshRecentWorks(); // 出片页保存成品后回到连接页，最近作品区立即跟上
         // 在线更新：若刚从「安装未知应用」设置页回来且更新卡还开着、安装包已下好，自动续上拉起安装器
         if (updateOverlay != null && updateOverlay.getVisibility() == View.VISIBLE
@@ -354,7 +386,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onPause() {
+        visibleToUser = false;
+        RemoteController controller = remote;
+        if (controller != null) {
+            controller.setPreviewVisible(false);
+            monitorResuming = currentPage == 2 && controller.isLiveViewOn() && !controller.isRecording();
+            if (monitorResuming) controller.stopLiveView();
+        }
+        super.onPause();
+    }
+
     @Override protected void onDestroy() {
+        uiClosed = true;
+        connectionFlow.cancel();
+        galleryFlow.cancel();
         pollHandler.removeCallbacks(pollTick);
         teardownRemote();
         Diag.setListener(null);
@@ -403,13 +449,13 @@ public class MainActivity extends Activity {
         b.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         if (primary) {
             b.setBackground(getDrawable(R.drawable.bg_btn_primary));
-            b.setTextColor(Ui.ACCENT_TX);
+            b.setTextColor(ui.ACCENT_TX);
         } else {
             b.setBackground(getDrawable(R.drawable.bg_btn_ghost));
-            b.setTextColor(Ui.TEXT);
+            b.setTextColor(ui.TEXT);
         }
         if (iconRes != 0) {
-            Drawable d = icon(iconRes, primary ? Ui.ACCENT_TX : Ui.TEXT);
+            Drawable d = icon(iconRes, primary ? ui.ACCENT_TX : ui.TEXT);
             int s = dp(19);
             d.setBounds(0, 0, s, s);
             b.setCompoundDrawables(d, null, null, null);
@@ -422,6 +468,7 @@ public class MainActivity extends Activity {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(getDrawable(R.drawable.bg_card));
+        if (glassTheme && currentPage != 2) GlassVisuals.panel(c, rootLayout, 14);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, dp(8), 0, dp(4));
@@ -432,8 +479,8 @@ public class MainActivity extends Activity {
     private EditText input(String hint, boolean password) {
         EditText e = new EditText(this);
         e.setHint(hint);
-        e.setTextColor(Ui.TEXT);
-        e.setHintTextColor(Ui.TEXT_DIM);
+        e.setTextColor(ui.TEXT);
+        e.setHintTextColor(ui.TEXT_DIM);
         e.setTextSize(15);
         e.setBackground(getDrawable(R.drawable.bg_input));
         if (password) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -444,7 +491,8 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         rootLayout = root;
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.BG);
+        root.setBackgroundColor(ui.BG);
+        if (glassTheme) GlassVisuals.backdrop(root);
         // v0.5：根布局不再统一留边——照片页网格/遥控页取景要全幅铺满；标题/页签/各页内容各自补内边距
         root.setPadding(0, dp(12), 0, 0);
 
@@ -454,14 +502,21 @@ public class MainActivity extends Activity {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         titleRow.setPadding(dp(14), 0, dp(14), 0);
         ImageView titleIcon = new ImageView(this);
-        titleIcon.setImageDrawable(icon(R.drawable.ic_camera, Ui.ACCENT));
+        titleIcon.setImageDrawable(icon(R.drawable.ic_camera, ui.ACCENT));
         titleRow.addView(titleIcon, new LinearLayout.LayoutParams(dp(30), dp(30)));
-        TextView title = txt("清木图传", 22, Ui.TEXT, true);
+        TextView title = txt("清木图传", 22, ui.TEXT, true);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.setMargins(dp(8), 0, 0, 0);
         titleRow.addView(title, tlp);
-        TextView ver = txt("v0.6.4", 11, Ui.TEXT_DIM, false);
+        android.widget.Space titleSpace = new android.widget.Space(this);
+        titleRow.addView(titleSpace, new LinearLayout.LayoutParams(0, 1, 1));
+        Button appearance = smallGhostBtn("主题");
+        appearance.setContentDescription("切换界面主题");
+        appearance.setOnClickListener(v -> showThemeChooser());
+        titleRow.addView(appearance);
+
+        TextView ver = txt("v" + Updater.currentVersion(this), 11, ui.TEXT_DIM, false);
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         vlp.setMargins(dp(8), dp(6), 0, 0);
@@ -477,9 +532,9 @@ public class MainActivity extends Activity {
         clp.setMargins(dp(14), dp(10), dp(14), dp(6));
         capsule.setLayoutParams(clp);
         capsuleIcon = new ImageView(this);
-        capsuleIcon.setImageDrawable(icon(R.drawable.ic_wifi, Ui.TEXT_DIM));
+        capsuleIcon.setImageDrawable(icon(R.drawable.ic_wifi, ui.TEXT_DIM));
         capsule.addView(capsuleIcon, new LinearLayout.LayoutParams(dp(18), dp(18)));
-        capsuleText = txt("未连接", 14, Ui.TEXT, true);
+        capsuleText = txt("未连接", 14, ui.TEXT, true);
         LinearLayout.LayoutParams ctlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ctlp.setMargins(dp(8), 0, 0, 0);
@@ -494,9 +549,9 @@ public class MainActivity extends Activity {
         String[] tabNames = {"连接", "照片", "遥控", "诊断"};
         for (int i = 0; i < 4; i++) {
             final int idx = i;
-            TextView t = txt(tabNames[i], 14, Ui.TEXT_DIM, true);
+            TextView t = txt(tabNames[i], 14, ui.TEXT_DIM, true);
             t.setGravity(Gravity.CENTER);
-            Drawable d = icon(tabIcons[i], Ui.TEXT_DIM);
+            Drawable d = icon(tabIcons[i], ui.TEXT_DIM);
             int s = dp(20);
             d.setBounds(0, 0, s, s);
             t.setCompoundDrawables(null, d, null, null);
@@ -522,29 +577,87 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private void showThemeChooser() {
+        final String old = Ui.chosen(this);
+        new android.app.AlertDialog.Builder(this).setTitle("界面主题")
+                .setSingleChoiceItems(Ui.THEME_NAMES, Ui.themeIndex(old), (dialog, which) -> {
+                    dialog.dismiss();
+                    String next = Ui.THEME_IDS[which];
+                    if (next.equals(old)) return;
+                    if (connectionFlow.busy() || galleryFlow.busy() || updateDownloading) {
+                        Toast.makeText(this, "等当前操作完成后再切换主题", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    prefs.edit().putString("ui_theme", next).apply();
+                    int page = currentPage;
+                    boolean previousMode = staMode, wu = wuCheck.isChecked();
+                    String ssid = ssidEt.getText().toString(), password = passEt.getText().toString();
+                    String host = hostEt.getText().toString(), port = portEt.getText().toString();
+                    int row = grid == null ? 0 : grid.getFirstVisiblePosition();
+                    setTheme(Ui.themeResource(next));
+                    ui = new Ui.Palette(this);
+                    glassTheme = "glass".equals(next);
+                    getWindow().setStatusBarColor(ui.BG);
+                    getWindow().setNavigationBarColor(ui.BG);
+                    buildUi();
+                    setMode(previousMode);
+                    wuCheck.setChecked(wu);
+                    ssidEt.setText(ssid);
+                    passEt.setText(password);
+                    hostEt.setText(host);
+                    portEt.setText(port);
+                    restoreConnectedHeader();
+                    rebuildDisplay();
+                    updateSelInfo();
+                    updateRetryTransfers();
+                    showPage(page);
+                    if (grid != null && row > 0 && row < displayRows.size()) grid.setSelection(row);
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void restoreConnectedHeader() {
+        AppState st = AppState.get();
+        PtpIpClient camera = st.client;
+        if (camera != null && camera.isConnected() && st.deviceInfo != null) {
+            PtpIpClient.DeviceInfo d = st.deviceInfo;
+            String model = (d.manufacturer + " " + d.model).trim();
+            setCapsule(true, "已连接 · " + model);
+            setStatus("已连接，可导入原片或打开监看", ui.OK);
+            devModelTv.setText("型号：" + model);
+            devFwTv.setText("固件：" + d.version);
+            devBatteryTv.setText("电量：" + (st.battery >= 0 ? st.battery + "%" : "—"));
+            devStorageTv.setText("存储卡：" + (st.storageId != 0 ? st.storageDesc : "—"));
+            profileTv.setText(cameraCapabilityText(st));
+        }
+        updateConnectionControls();
+        refreshRemoteEnabled();
+    }
+
     private void showPage(int idx) {
         currentPage = idx;
         setRemoteFullscreen(idx == 2); // v0.5.1：遥控页 = 真全屏沉浸取景，进页藏尽 App 框架与系统栏
         for (int i = 0; i < 4; i++) {
             pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            tabBtns[i].setTextColor(i == idx ? Ui.ACCENT : Ui.TEXT_DIM);
+            tabBtns[i].setTextColor(i == idx ? ui.ACCENT : ui.TEXT_DIM);
             Drawable d = tabBtns[i].getCompoundDrawables()[1];
-            if (d != null) d.setTint(i == idx ? Ui.ACCENT : Ui.TEXT_DIM);
+            if (d != null) d.setTint(i == idx ? ui.ACCENT : ui.TEXT_DIM);
         }
         // 切离遥控页时停取景，避免后台占用命令通道拖慢图传；面板/大图/选择弹层一并收起
+        if (remote != null) remote.setPreviewVisible(visibleToUser && idx == 2);
         if (idx != 2) {
-            if (remote != null && remote.isLiveViewOn()) remote.stopLiveView();
+            if (remote != null && remote.isLiveViewOn() && !remote.isRecording()) remote.stopLiveView();
             if (rcPanelOpen) setPanelOpen(false);
             if (rcBigOverlay != null) rcBigOverlay.setVisibility(View.GONE);
             if (rcOverlay != null) rcOverlay.setVisibility(View.GONE);
         }
         // 相机式体验：进遥控页即开取景（门控不允许时中枢自己回状态文案，不硬闯）
-        if (idx == 2 && remote != null && AppState.get().sessionReady()) {
+        if (idx == 2 && visibleToUser && remote != null && AppState.get().sessionReady()) {
             if (!remote.isLiveViewOn() && remote.featureAllowed(RemoteController.F_LIVEVIEW)) remote.startLiveView();
             remote.loadQuickProps();
         }
         if (idx == 0) refreshRecentWorks();
-        if (idx == 1) updatePhotosEmptyState();
+        if (idx == 1) { updatePhotosEmptyState(); enqueueInfoAroundVisible(); }
     }
 
     /**
@@ -589,14 +702,15 @@ public class MainActivity extends Activity {
         col.setPadding(dp(14), 0, dp(14), dp(10)); // v0.5：根布局不再统一留边，各页自补
         scroll.addView(col);
         pageRoot.addView(scroll);
+        if (glassTheme) scroll.setOnScrollChangeListener((v,x,y,ox,oy) -> GlassVisuals.sceneMoved(rootLayout));
 
         // 入口切换
         LinearLayout modeRow = new LinearLayout(this);
-        modeApBtn = txt("相机热点（AP）", 14, Ui.ACCENT_TX, true);
+        modeApBtn = txt("相机热点（AP）", 14, ui.ACCENT_TX, true);
         modeApBtn.setGravity(Gravity.CENTER);
         modeApBtn.setBackground(getDrawable(R.drawable.bg_btn_primary));
         modeApBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
-        modeStaBtn = txt("连接至 PC（填 IP）", 14, Ui.TEXT, true);
+        modeStaBtn = txt("连接至 PC（填 IP）", 14, ui.TEXT, true);
         modeStaBtn.setGravity(Gravity.CENTER);
         modeStaBtn.setBackground(getDrawable(R.drawable.bg_btn_ghost));
         modeStaBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
@@ -617,7 +731,7 @@ public class MainActivity extends Activity {
         apFields.addView(ssidEt, matchWrap());
         LinearLayout.LayoutParams plp = matchWrap(); plp.setMargins(0, dp(8), 0, 0);
         apFields.addView(passEt, plp);
-        apFields.addView(txt("在相机上：设置菜单 → Wi-Fi →「建立 Wi-Fi 连接」，屏幕会显示 SSID 与密码。联调前请先强行停止 SnapBridge，它会抢连接。", 12, Ui.TEXT_DIM, false), wrapMargin(8));
+        apFields.addView(txt("在相机上：设置菜单 → Wi-Fi →「建立 Wi-Fi 连接」，屏幕会显示 SSID 与密码。联调前请先强行停止 SnapBridge，它会抢连接。", 12, ui.TEXT_DIM, false), wrapMargin(8));
         col.addView(apFields);
 
         // STA 字段
@@ -629,15 +743,15 @@ public class MainActivity extends Activity {
         staFields.addView(hostEt, matchWrap());
         LinearLayout.LayoutParams plp2 = matchWrap(); plp2.setMargins(0, dp(8), 0, 0);
         staFields.addView(portEt, plp2);
-        staFields.addView(txt("相机用「连接至 PC」加入与手机相同的局域网后，相机屏上会显示其 IP，填到这里。手机无需连相机热点。", 12, Ui.TEXT_DIM, false), wrapMargin(8));
+        staFields.addView(txt("相机用「连接至 PC」加入与手机相同的局域网后，相机屏上会显示其 IP，填到这里。手机无需连相机热点。", 12, ui.TEXT_DIM, false), wrapMargin(8));
         staFields.setVisibility(View.GONE);
         col.addView(staFields);
 
         wuCheck = new CheckBox(this);
         wuCheck.setText("经 WU-1a/1b 无线适配器连接（老机型）");
-        wuCheck.setTextColor(Ui.TEXT);
+        wuCheck.setTextColor(ui.TEXT);
         wuCheck.setTextSize(13);
-        wuCheck.setButtonTintList(ColorStateList.valueOf(Ui.ACCENT));
+        wuCheck.setButtonTintList(ColorStateList.valueOf(ui.ACCENT));
         col.addView(wuCheck, wrapMargin(6));
 
         LinearLayout btnRow = new LinearLayout(this);
@@ -652,7 +766,7 @@ public class MainActivity extends Activity {
         connectBtn.setOnClickListener(v -> guarded("连接相机", this::onConnectClicked));
         disconnectBtn.setOnClickListener(v -> guarded("断开连接", this::onDisconnectClicked));
 
-        statusTv = txt("状态：未连接", 13, Ui.TEXT_DIM, false);
+        statusTv = txt("状态：未连接", 13, ui.TEXT_DIM, false);
         col.addView(statusTv, wrapMargin(10));
         LinearLayout next = new LinearLayout(this);
         importShortcut = btn("导入原片", R.drawable.ic_download, true);
@@ -670,10 +784,11 @@ public class MainActivity extends Activity {
         manualWifi.setOnClickListener(v -> guarded("使用已连接的热点", () -> {
             Network wifi = AppState.get().wifi.findWifiNetwork(PtpIpClient.DEFAULT_HOST);
             if (wifi == null) {
-                setStatus("没找到可直达相机的 Wi-Fi，请先在系统设置连上相机热点", Ui.ERR);
+                setStatus("没找到可直达相机的 Wi-Fi，请先在系统设置连上相机热点", ui.ERR);
                 return;
             }
-            bg.execute(() -> doPtpConnect(wifi, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT));
+            long stamp = beginConnection("正在通过已连接的热点连接相机…");
+            if (stamp != 0) submitConnection(stamp, wifi, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT, wuCheck.isChecked());
         }));
         col.addView(manualWifi, wrapMargin(8));
 
@@ -682,24 +797,24 @@ public class MainActivity extends Activity {
         LinearLayout devHead = new LinearLayout(this);
         devHead.setGravity(Gravity.CENTER_VERTICAL);
         ImageView camIc = new ImageView(this);
-        camIc.setImageDrawable(icon(R.drawable.ic_camera, Ui.ACCENT));
+        camIc.setImageDrawable(icon(R.drawable.ic_camera, ui.ACCENT));
         devHead.addView(camIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView devTitle = txt("相机信息", 15, Ui.TEXT, true);
+        TextView devTitle = txt("相机信息", 15, ui.TEXT, true);
         LinearLayout.LayoutParams dhlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dhlp.setMargins(dp(8), 0, 0, 0);
         devHead.addView(devTitle, dhlp);
         devCard.addView(devHead);
-        devModelTv = txt("型号：—", 13, Ui.TEXT, false);
-        devFwTv = txt("固件：—", 13, Ui.TEXT_DIM, false);
+        devModelTv = txt("型号：—", 13, ui.TEXT, false);
+        devFwTv = txt("固件：—", 13, ui.TEXT_DIM, false);
         devCard.addView(devModelTv, wrapMargin(8));
         devCard.addView(devFwTv, wrapMargin(2));
         LinearLayout batRow = new LinearLayout(this);
         batRow.setGravity(Gravity.CENTER_VERTICAL);
         ImageView batIc = new ImageView(this);
-        batIc.setImageDrawable(icon(R.drawable.ic_battery, Ui.ACCENT));
+        batIc.setImageDrawable(icon(R.drawable.ic_battery, ui.ACCENT));
         batRow.addView(batIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        devBatteryTv = txt("电量：—", 13, Ui.TEXT, false);
+        devBatteryTv = txt("电量：—", 13, ui.TEXT, false);
         LinearLayout.LayoutParams btlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         btlp.setMargins(dp(8), 0, 0, 0);
@@ -708,20 +823,20 @@ public class MainActivity extends Activity {
         LinearLayout sdRow = new LinearLayout(this);
         sdRow.setGravity(Gravity.CENTER_VERTICAL);
         ImageView sdIc = new ImageView(this);
-        sdIc.setImageDrawable(icon(R.drawable.ic_sdcard, Ui.ACCENT));
+        sdIc.setImageDrawable(icon(R.drawable.ic_sdcard, ui.ACCENT));
         sdRow.addView(sdIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        devStorageTv = txt("存储卡：—", 13, Ui.TEXT, false);
+        devStorageTv = txt("存储卡：—", 13, ui.TEXT, false);
         LinearLayout.LayoutParams sdlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sdlp.setMargins(dp(8), 0, 0, 0);
         sdRow.addView(devStorageTv, sdlp);
         devCard.addView(sdRow, wrapMargin(4));
-        profileTv = txt("", 12, Ui.TEXT_DIM, false);
+        profileTv = txt("", 12, ui.TEXT_DIM, false);
         devCard.addView(profileTv, wrapMargin(6));
         col.addView(devCard);
 
         // —— 功能总览卡组（v0.4.1）：四张卡一字排开，角标如实标注可用状态 ——
-        col.addView(txt("功能总览", 13, Ui.TEXT_DIM, true), wrapMargin(12));
+        col.addView(txt("功能总览", 13, ui.TEXT_DIM, true), wrapMargin(12));
         LinearLayout featRow = new LinearLayout(this);
         featRow.addView(featureCard(R.drawable.ic_download, "图传", "照片/视频下载到相册",
                 "需连接相机", false, () -> showPage(0)), featureLp(0));
@@ -738,9 +853,9 @@ public class MainActivity extends Activity {
         LinearLayout wkHead = new LinearLayout(this);
         wkHead.setGravity(Gravity.CENTER_VERTICAL);
         ImageView wkIc = new ImageView(this);
-        wkIc.setImageDrawable(icon(R.drawable.ic_edit, Ui.ACCENT));
+        wkIc.setImageDrawable(icon(R.drawable.ic_edit, ui.ACCENT));
         wkHead.addView(wkIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView wkTitle = txt("最近作品", 15, Ui.TEXT, true);
+        TextView wkTitle = txt("最近作品", 15, ui.TEXT, true);
         LinearLayout.LayoutParams wklp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wklp.setMargins(dp(8), 0, 0, 0);
@@ -751,7 +866,7 @@ public class MainActivity extends Activity {
         worksRow = new LinearLayout(this);
         wkScroll.addView(worksRow);
         worksCard.addView(wkScroll, wrapMargin(8));
-        worksEmptyTv = txt("还没有出片作品。点下方按钮，挑一张手机里的照片就能加水印边框、套滤镜，不用等相机。", 12, Ui.TEXT_DIM, false);
+        worksEmptyTv = txt("还没有出片作品。点下方按钮，挑一张手机里的照片就能加水印边框、套滤镜，不用等相机。", 12, ui.TEXT_DIM, false);
         worksCard.addView(worksEmptyTv, wrapMargin(8));
         worksEmptyBtn = btn("挑一张照片出片", R.drawable.ic_edit, true);
         worksEmptyBtn.setOnClickListener(v -> openEditorImport());
@@ -769,18 +884,18 @@ public class MainActivity extends Activity {
         LinearLayout abHead = new LinearLayout(this);
         abHead.setGravity(Gravity.CENTER_VERTICAL);
         ImageView abIc = new ImageView(this);
-        abIc.setImageDrawable(icon(R.drawable.ic_settings, Ui.ACCENT));
+        abIc.setImageDrawable(icon(R.drawable.ic_settings, ui.ACCENT));
         abHead.addView(abIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView abTitle = txt("关于与兼容性", 15, Ui.TEXT, true);
+        TextView abTitle = txt("关于与兼容性", 15, ui.TEXT, true);
         LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ablp.setMargins(dp(8), 0, 0, 0);
         abHead.addView(abTitle, ablp);
         aboutCard.addView(abHead);
-        aboutCard.addView(txt("首测机型：Nikon Z fc。其余尼康机型（Z 系列、内置 Wi-Fi 单反、Coolpix Wi-Fi 机型）走标准 PTP/IP 协议兼容、待真机验证；连接后会按相机型号自动匹配机型 profile（见诊断页 PROFILE 行），未知机型用标准默认档直连、不会拦截。", 12, Ui.TEXT_DIM, false), wrapMargin(8));
-        aboutCard.addView(txt("无 Wi-Fi 的机型（如仅蓝牙的 D3400/D3500）没有任何 PTP/IP 入口，物理上无法使用本 App。老机型插上 WU-1a/1b 无线适配器后，勾选上方「经 WU 适配器」再连接。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
-        aboutCard.addView(txt("当前版本 v" + Updater.currentVersion(this) + "。在线更新走 GitHub 发布源：启动时自动检查一次，连着相机热点（无互联网）时会自动跳过、不打扰；更新包下载到缓存目录，校验大小后经系统安装器安装。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
-        aboutCard.addView(txt("滤镜（共 " + Filters.COUNT + " 款）：带 LUT 的 19 款出片时用 17³ 三维查找表高精度渲染，监看预览为矩阵近似。参数来源：富士数字模拟剖面由 Stuart Sowerby 免费发布（blog.sowerby.me）后拟合；柯达 Portra 400、富士 Pro 400H / Astia 100F、Kodak Tri-X 400、Ilford HP5 Plus、Fuji Neopan Acros 100 源自 Pat David 胶片仿真合集（署名 Pat David、Pavlov Dmitry、Michael Ezra，CC BY-SA 4.0）；经典负片等桥接款经 rollfilm（MIT）转存的富士官方 LUT 数据换算、属风格近似，其中怀旧负片的源数据含 GPL-3 衍生背景；徕卡 4 款无公开实测数据，为公式构造的「风格致敬」。各品牌名称仅作风格描述，不代表官方关联。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
+        aboutCard.addView(txt("首测机型：Nikon Z fc。其余尼康机型（Z 系列、内置 Wi-Fi 单反、Coolpix Wi-Fi 机型）走标准 PTP/IP 协议兼容、待真机验证；连接后会按相机型号自动匹配机型 profile（见诊断页 PROFILE 行），未知机型用标准默认档直连、不会拦截。", 12, ui.TEXT_DIM, false), wrapMargin(8));
+        aboutCard.addView(txt("无 Wi-Fi 的机型（如仅蓝牙的 D3400/D3500）没有任何 PTP/IP 入口，物理上无法使用本 App。老机型插上 WU-1a/1b 无线适配器后，勾选上方「经 WU 适配器」再连接。", 12, ui.TEXT_DIM, false), wrapMargin(6));
+        aboutCard.addView(txt("当前版本 v" + Updater.currentVersion(this) + "。在线更新走 GitHub 发布源：启动时自动检查一次，连着相机热点（无互联网）时会自动跳过、不打扰；更新包下载到缓存目录，校验大小后经系统安装器安装。", 12, ui.TEXT_DIM, false), wrapMargin(6));
+        aboutCard.addView(txt("滤镜（共 " + Filters.COUNT + " 款）：带 LUT 的 19 款出片时用 17³ 三维查找表高精度渲染，监看预览为矩阵近似。参数来源：富士数字模拟剖面由 Stuart Sowerby 免费发布（blog.sowerby.me）后拟合；柯达 Portra 400、富士 Pro 400H / Astia 100F、Kodak Tri-X 400、Ilford HP5 Plus、Fuji Neopan Acros 100 源自 Pat David 胶片仿真合集（署名 Pat David、Pavlov Dmitry、Michael Ezra，CC BY-SA 4.0）；经典负片等桥接款经 rollfilm（MIT）转存的富士官方 LUT 数据换算、属风格近似，其中怀旧负片的源数据含 GPL-3 衍生背景；徕卡 4 款无公开实测数据，为公式构造的「风格致敬」。各品牌名称仅作风格描述，不代表官方关联。", 12, ui.TEXT_DIM, false), wrapMargin(6));
         Button updBtn = btn("检查更新", R.drawable.ic_download, false);
         updBtn.setOnClickListener(v -> checkUpdate(true));
         LinearLayout.LayoutParams ublp2 = matchWrap(); ublp2.setMargins(0, dp(8), 0, 0);
@@ -792,18 +907,18 @@ public class MainActivity extends Activity {
         LinearLayout mgHead = new LinearLayout(this);
         mgHead.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mgIc = new ImageView(this);
-        mgIc.setImageDrawable(icon(R.drawable.ic_sdcard, Ui.ACCENT));
+        mgIc.setImageDrawable(icon(R.drawable.ic_sdcard, ui.ACCENT));
         mgHead.addView(mgIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView mgTitle = txt("相机管理", 15, Ui.TEXT, true);
+        TextView mgTitle = txt("相机管理", 15, ui.TEXT, true);
         LinearLayout.LayoutParams mglp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         mglp.setMargins(dp(8), 0, 0, 0);
         mgHead.addView(mgTitle, mglp);
         mgmtCard.addView(mgHead);
-        formatWarnTv = txt("格式化会清空当前存储卡上的全部照片与视频，不可恢复。本功能未经真机验证，强烈建议先拿一张空卡/废卡试，不要对主力卡首次使用。", 12, Ui.TEXT_DIM, false);
+        formatWarnTv = txt("格式化会清空当前存储卡上的全部照片与视频，不可恢复。本功能未经真机验证，强烈建议先拿一张空卡/废卡试，不要对主力卡首次使用。", 12, ui.TEXT_DIM, false);
         mgmtCard.addView(formatWarnTv, wrapMargin(8));
         formatBtn = btn("格式化存储卡", R.drawable.ic_delete, false);
-        formatBtn.setTextColor(Ui.ERR);
+        formatBtn.setTextColor(ui.ERR);
         LinearLayout.LayoutParams fblp = matchWrap(); fblp.setMargins(0, dp(8), 0, 0);
         mgmtCard.addView(formatBtn, fblp);
         formatBtn.setOnClickListener(v -> guarded("格式化", this::onFormatClicked));
@@ -830,7 +945,7 @@ public class MainActivity extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), dp(14), dp(14), dp(14));
-        homeBigNameTv = txt("", 14, Ui.TEXT, true);
+        homeBigNameTv = txt("", 14, ui.TEXT, true);
         col.addView(homeBigNameTv);
         homeBigIv = new ImageView(this);
         homeBigIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -951,7 +1066,7 @@ public class MainActivity extends Activity {
         for (final WorkItem it : items) {
             ImageView iv = new ImageView(this);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setBackgroundColor(Ui.PANEL_ALT);
+            iv.setBackgroundColor(ui.PANEL_ALT);
             if (it.thumb != null) iv.setImageBitmap(it.thumb);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(72));
             lp.setMargins(0, 0, dp(8), 0);
@@ -988,20 +1103,20 @@ public class MainActivity extends Activity {
         c.setBackground(getDrawable(R.drawable.bg_card));
         c.setPadding(dp(8), dp(10), dp(8), dp(10));
         ImageView iv = new ImageView(this);
-        iv.setImageDrawable(icon(iconRes, Ui.ACCENT));
+        iv.setImageDrawable(icon(iconRes, ui.ACCENT));
         c.addView(iv, new LinearLayout.LayoutParams(dp(22), dp(22)));
-        TextView n = txt(name, 14, Ui.TEXT, true);
+        TextView n = txt(name, 14, ui.TEXT, true);
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         nlp.setMargins(0, dp(6), 0, 0);
         c.addView(n, nlp);
-        TextView d = txt(desc, 11, Ui.TEXT_DIM, false);
+        TextView d = txt(desc, 11, ui.TEXT_DIM, false);
         d.setMinLines(2);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dlp.setMargins(0, dp(2), 0, 0);
         c.addView(d, dlp);
-        TextView b = txt(badge, 10, free ? Ui.ACCENT_TX : Ui.TEXT_DIM, true);
+        TextView b = txt(badge, 10, free ? ui.ACCENT_TX : ui.TEXT_DIM, true);
         b.setGravity(Gravity.CENTER);
         b.setPadding(dp(6), dp(3), dp(6), dp(3));
         b.setBackground(getDrawable(free ? R.drawable.bg_btn_primary : R.drawable.bg_chip));
@@ -1092,9 +1207,9 @@ public class MainActivity extends Activity {
         apFields.setVisibility(sta ? View.GONE : View.VISIBLE);
         staFields.setVisibility(sta ? View.VISIBLE : View.GONE);
         modeApBtn.setBackground(getDrawable(sta ? R.drawable.bg_btn_ghost : R.drawable.bg_btn_primary));
-        modeApBtn.setTextColor(sta ? Ui.TEXT : Ui.ACCENT_TX);
+        modeApBtn.setTextColor(sta ? ui.TEXT : ui.ACCENT_TX);
         modeStaBtn.setBackground(getDrawable(sta ? R.drawable.bg_btn_primary : R.drawable.bg_btn_ghost));
-        modeStaBtn.setTextColor(sta ? Ui.ACCENT_TX : Ui.TEXT);
+        modeStaBtn.setTextColor(sta ? ui.ACCENT_TX : ui.TEXT);
     }
 
     // ---------- 照片页 ----------
@@ -1105,8 +1220,8 @@ public class MainActivity extends Activity {
         pageRoot.addView(col);
 
         // 自动回传状态横幅（开启时在图库页顶部明示）
-        autoBannerTv = txt("", 13, Ui.ACCENT_TX, true);
-        autoBannerTv.setBackgroundColor(Ui.ACCENT);
+        autoBannerTv = txt("", 13, ui.ACCENT_TX, true);
+        autoBannerTv.setBackgroundColor(ui.ACCENT);
         autoBannerTv.setPadding(dp(10), dp(6), dp(10), dp(6));
         autoBannerTv.setVisibility(View.GONE);
         col.addView(autoBannerTv);
@@ -1118,7 +1233,7 @@ public class MainActivity extends Activity {
         photosEmptyCard.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams elp0 = matchWrap(); elp0.setMargins(dp(10), 0, dp(10), dp(8));
         photosEmptyCard.setLayoutParams(elp0);
-        photosEmptyTv = txt("", 13, Ui.TEXT_DIM, false);
+        photosEmptyTv = txt("", 13, ui.TEXT_DIM, false);
         photosEmptyCard.addView(photosEmptyTv);
         Button emptyEditBtn = btn("挑一张照片出片（不用相机）", R.drawable.ic_edit, true);
         emptyEditBtn.setOnClickListener(v -> openEditorImport());
@@ -1134,20 +1249,20 @@ public class MainActivity extends Activity {
         LinearLayout autoHead = new LinearLayout(this);
         autoHead.setGravity(Gravity.CENTER_VERTICAL);
         ImageView autoIc = new ImageView(this);
-        autoIc.setImageDrawable(icon(R.drawable.ic_auto, Ui.ACCENT));
+        autoIc.setImageDrawable(icon(R.drawable.ic_auto, ui.ACCENT));
         autoHead.addView(autoIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView autoTitle = txt("拍完自动回传", 15, Ui.TEXT, true);
+        TextView autoTitle = txt("拍完自动回传", 15, ui.TEXT, true);
         LinearLayout.LayoutParams atlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         atlp.setMargins(dp(8), 0, 0, 0);
         autoHead.addView(autoTitle, atlp);
         autoDlCheck = new CheckBox(this);
         autoDlCheck.setText("开启");
-        autoDlCheck.setTextColor(Ui.TEXT);
+        autoDlCheck.setTextColor(ui.TEXT);
         autoDlCheck.setTextSize(13);
-        autoDlCheck.setButtonTintList(ColorStateList.valueOf(Ui.ACCENT));
+        autoDlCheck.setButtonTintList(ColorStateList.valueOf(ui.ACCENT));
         autoDlCheck.setChecked(prefs.getBoolean("auto_dl", false)); // 默认关，先回填再挂监听防误触发
         autoHead.addView(autoDlCheck);
-        autoToggleTv = txt("展开", 12, Ui.ACCENT, true);
+        autoToggleTv = txt("展开", 12, ui.ACCENT, true);
         autoToggleTv.setPadding(dp(10), dp(6), dp(2), dp(6));
         autoToggleTv.setOnClickListener(v -> { autoExpanded = !autoExpanded; updateAutoUi(); });
         autoHead.addView(autoToggleTv);
@@ -1155,14 +1270,14 @@ public class MainActivity extends Activity {
         autoExpanded = prefs.getBoolean("auto_dl", false); // 开启状态默认展开，关闭默认折叠成一行
         autoBody = new LinearLayout(this);
         autoBody.setOrientation(LinearLayout.VERTICAL);
-        autoBody.addView(txt("连接期间相机拍的新照片（遥控拍摄或直接按相机快门都算）自动排队下载到相册；与已下载记录去重，不会重复传。默认关。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
+        autoBody.addView(txt("连接期间相机拍的新照片（遥控拍摄或直接按相机快门都算）自动排队下载到相册；与已下载记录去重，不会重复传。默认关。", 12, ui.TEXT_DIM, false), wrapMargin(6));
         LinearLayout autoModeRow = new LinearLayout(this);
         autoModeRow.setGravity(Gravity.CENTER_VERTICAL);
-        autoModeRow.addView(txt("范围", 13, Ui.TEXT_DIM, false));
-        autoJpgBtn = txt("仅 JPG", 13, Ui.TEXT, true);
+        autoModeRow.addView(txt("范围", 13, ui.TEXT_DIM, false));
+        autoJpgBtn = txt("仅 JPG", 13, ui.TEXT, true);
         autoJpgBtn.setGravity(Gravity.CENTER);
         autoJpgBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
-        autoAllBtn = txt("JPG + RAW", 13, Ui.TEXT, true);
+        autoAllBtn = txt("JPG + RAW", 13, ui.TEXT, true);
         autoAllBtn.setGravity(Gravity.CENTER);
         autoAllBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
         LinearLayout.LayoutParams amlp = new LinearLayout.LayoutParams(
@@ -1174,7 +1289,7 @@ public class MainActivity extends Activity {
         amlp2.setMargins(dp(8), 0, 0, 0);
         autoModeRow.addView(autoAllBtn, amlp2);
         autoBody.addView(autoModeRow, wrapMargin(8));
-        autoHintTv = txt("", 12, Ui.TEXT_DIM, false);
+        autoHintTv = txt("", 12, ui.TEXT_DIM, false);
         autoBody.addView(autoHintTv, wrapMargin(6));
         autoCard.addView(autoBody);
         col.addView(autoCard);
@@ -1199,7 +1314,7 @@ public class MainActivity extends Activity {
         toolBar.setPadding(dp(10), dp(8), dp(10), dp(2));
         LinearLayout toolRow1 = new LinearLayout(this);
         toolRow1.setGravity(Gravity.CENTER_VERTICAL);
-        selInfoTv = txt("已选 0 个文件 · 0 B", 12, Ui.TEXT, true);
+        selInfoTv = txt("已选 0 个文件 · 0 B", 12, ui.TEXT, true);
         selInfoTv.setSingleLine(true);
         selInfoTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         toolRow1.addView(selInfoTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -1210,6 +1325,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         nlp.setMargins(dp(6), 0, 0, 0);
         toolRow1.addView(noneBtn, nlp);
+        galleryRefresh = smallGhostBtn("刷新");
+        galleryRefresh.setContentDescription("刷新相机照片");
+        galleryRefresh.setOnClickListener(v -> guarded("刷新相机照片", this::loadPhotos));
+        LinearLayout.LayoutParams reloadLp = matchWrap();
+        reloadLp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+        reloadLp.leftMargin = dp(6);
+        toolRow1.addView(galleryRefresh, reloadLp);
         allBtn.setOnClickListener(v -> {
             GallerySelection.selectVisible(AppState.get().photos, this::photoVisible);
             updateSelInfo();
@@ -1222,7 +1344,7 @@ public class MainActivity extends Activity {
         LinearLayout toolRow2 = new LinearLayout(this);
         toolRow2.setGravity(Gravity.CENTER_VERTICAL);
         ImageView fIc = new ImageView(this);
-        fIc.setImageDrawable(icon(R.drawable.ic_filter, Ui.TEXT_DIM));
+        fIc.setImageDrawable(icon(R.drawable.ic_filter, ui.TEXT_DIM));
         toolRow2.addView(fIc, new LinearLayout.LayoutParams(dp(16), dp(16)));
         android.widget.HorizontalScrollView fScroll = new android.widget.HorizontalScrollView(this);
         fScroll.setHorizontalScrollBarEnabled(false);
@@ -1230,7 +1352,7 @@ public class MainActivity extends Activity {
         String[] chipNames = {"全部", "未下载", "仅 JPG", "仅 RAW", "日期"};
         for (int i = 0; i < 5; i++) {
             final int idx = i;
-            TextView chip = txt(chipNames[i], 12, Ui.TEXT, true);
+            TextView chip = txt(chipNames[i], 12, ui.TEXT, true);
             chip.setGravity(Gravity.CENTER);
             chip.setPadding(dp(10), dp(4), dp(10), dp(4));
             chip.setOnClickListener(v -> onFilterChip(idx));
@@ -1246,10 +1368,10 @@ public class MainActivity extends Activity {
         toolRow2.addView(fScroll, fslp);
         diskCacheCheck = new CheckBox(this);
         diskCacheCheck.setText("磁盘缓存");
-        diskCacheCheck.setTextColor(Ui.TEXT_DIM);
+        diskCacheCheck.setTextColor(ui.TEXT_DIM);
         diskCacheCheck.setTextSize(12);
         diskCacheCheck.setChecked(true);
-        diskCacheCheck.setButtonTintList(ColorStateList.valueOf(Ui.ACCENT));
+        diskCacheCheck.setButtonTintList(ColorStateList.valueOf(ui.ACCENT));
         diskCacheCheck.setOnCheckedChangeListener((b, checked) -> {
             thumbCache.diskEnabled = checked;
             Diag.op("THUMB", "磁盘缓存 " + (checked ? "开启" : "关闭"));
@@ -1267,7 +1389,7 @@ public class MainActivity extends Activity {
         grid.setHorizontalSpacing(dp(2));
         grid.setVerticalSpacing(dp(2));
         // v0.5：全幅铺满——左右贴边、间距压到 2dp；底部留白给悬浮操作栏让位（滚动到底最后一行不被遮）
-        grid.setPadding(dp(2), dp(4), dp(2), dp(96));
+        grid.setPadding(dp(2), dp(4), dp(2), dp(128));
         adapter = new PhotoAdapter();
         grid.setAdapter(adapter);
         grid.setOnItemClickListener((parent, view, position, id) -> guarded("选择照片", () -> {
@@ -1314,14 +1436,15 @@ public class MainActivity extends Activity {
         LinearLayout floatBar = new LinearLayout(this);
         floatBar.setOrientation(LinearLayout.VERTICAL);
         floatBar.setBackground(getDrawable(R.drawable.bg_card));
+        if (glassTheme) GlassVisuals.panel(floatBar, rootLayout, 14);
         floatBar.setPadding(dp(12), dp(8), dp(12), dp(10));
-        dlFileTv = txt("未开始下载", 11, Ui.TEXT_DIM, false);
+        dlFileTv = txt("未开始下载", 11, ui.TEXT_DIM, false);
         dlFileTv.setSingleLine(true);
         dlFileTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         floatBar.addView(dlFileTv);
         dlBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         dlBar.setMax(100);
-        dlBar.setProgressTintList(ColorStateList.valueOf(Ui.ACCENT));
+        dlBar.setProgressTintList(ColorStateList.valueOf(ui.ACCENT));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(5));
         blp.setMargins(0, dp(4), 0, 0);
@@ -1329,7 +1452,7 @@ public class MainActivity extends Activity {
         LinearLayout dlRow = new LinearLayout(this);
         dlRow.setGravity(Gravity.CENTER_VERTICAL);
         delBtn = btn("删除所选", R.drawable.ic_delete, false);
-        delBtn.setTextColor(Ui.ERR);
+        delBtn.setTextColor(ui.ERR);
         editBtn = btn("出片", R.drawable.ic_edit, false);
         dlBtn = btn("下载所选到相册", R.drawable.ic_download, true);
         for (Button b : new Button[]{delBtn, editBtn, dlBtn}) {
@@ -1347,6 +1470,10 @@ public class MainActivity extends Activity {
         dlRow.addView(dlBtn, drlp);
         LinearLayout.LayoutParams frlp = matchWrap(); frlp.setMargins(0, dp(8), 0, 0);
         floatBar.addView(dlRow, frlp);
+        retryTransfers = smallGhostBtn("重试未完成");
+        retryTransfers.setVisibility(View.GONE);
+        retryTransfers.setOnClickListener(v -> guarded("重试未完成", this::retryFailedTransfers));
+        floatBar.addView(retryTransfers, wrapMargin(4));
         dlBtn.setOnClickListener(v -> guarded("下载照片", this::onDownloadClicked));
         delBtn.setOnClickListener(v -> guarded("删除照片", this::onDeleteClicked));
         editBtn.setOnClickListener(v -> guarded("出片", this::onEditClicked));
@@ -1368,7 +1495,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams ovlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         ovlp.setMargins(dp(22), 0, dp(22), 0);
-        phOvTitleTv = txt("选择", 16, Ui.TEXT, true);
+        phOvTitleTv = txt("选择", 16, ui.TEXT, true);
         ovCard.addView(phOvTitleTv);
         ScrollView ovScroll = new ScrollView(this);
         phOvList = new LinearLayout(this);
@@ -1395,21 +1522,20 @@ public class MainActivity extends Activity {
     // ---------- v0.3 自动回传 ----------
 
     /** 远控中枢的自动回传接管方：在其 exec 线程被调用，只做去重判定 + 非阻塞入队 */
-    private final RemoteController.AutoTransferHandler autoTransferHandler = (handle, oi) -> {
-        AppState autoState = AppState.get();
-        PtpIpClient sourceClient = autoState.client;
-        String sourceStorage = autoState.storageIdentity;
+    private boolean enqueueAuto(PtpIpClient sourceClient, String sourceStorage, int handle, PtpIpClient.ObjectInfo oi) {
+        if (uiClosed || sourceClient == null || AppState.get().client != sourceClient) return false;
         if (DownloadRecord.isVerified(sourceClient, sourceStorage, handle, oi)) {
             Diag.op("AUTO", oi.filename + " 已在已下载记录中，自动回传跳过（去重）");
             return true;
         }
-        if (DownloadService.hasPending(oi.filename)) {
+        if (DownloadService.hasPending(sourceClient, handle)) {
             Diag.op("AUTO", oi.filename + " 已在下载队列中，自动回传跳过（去重）");
             return true;
         }
         try {
-            DownloadService.enqueue(MainActivity.this,
+            int added = DownloadService.enqueue(MainActivity.this,
                     Collections.singletonList(new DownloadService.Job(sourceClient, handle, oi, sourceStorage)));
+            if (added == 0) return true;
             Diag.op("AUTO", "自动回传入队：" + oi.filename + "（" + PhotoItem.fmtSize(oi.size) + "）");
             runOnUiThread(() -> Toast.makeText(MainActivity.this, "自动回传：" + oi.filename, Toast.LENGTH_SHORT).show());
         } catch (Exception e) {
@@ -1417,20 +1543,22 @@ public class MainActivity extends Activity {
             Diag.op("AUTO", "自动回传入队失败（可能被系统后台启动限制，保持 App 在前台可避免）：" + e.getMessage());
         }
         return true;
-    };
+    }
 
     /** 把当前自动回传设置同步给遥控中枢 + 刷新横幅/按钮样式（连接装配、开关变更时调用） */
     private void applyAutoSettings() {
         boolean on = prefs.getBoolean("auto_dl", false);
         boolean raw = prefs.getInt("auto_dl_mode", 0) == 1;
-        if (remote != null) remote.setAutoTransfer(on, raw, autoTransferHandler);
+        PtpIpClient source = AppState.get().client;
+        String storage = AppState.get().storageIdentity;
+        if (remote != null) remote.setAutoTransfer(on, raw, (h, info) -> enqueueAuto(source, storage, h, info));
         updateAutoUi();
     }
 
     private void styleAutoModeBtn(TextView t, boolean on) {
         if (t == null) return;
         t.setBackground(getDrawable(on ? R.drawable.bg_btn_primary : R.drawable.bg_btn_ghost));
-        t.setTextColor(on ? Ui.ACCENT_TX : Ui.TEXT);
+        t.setTextColor(on ? ui.ACCENT_TX : ui.TEXT);
     }
 
     private void updateAutoUi() {
@@ -1475,10 +1603,12 @@ public class MainActivity extends Activity {
             if (!photoVisible(p)) continue;
             PhotoItem.Kind k = p.kind();
             if (k == PhotoItem.Kind.JPG || k == PhotoItem.Kind.NEF) {
-                GalleryRow r = pairMap.get(p.baseName());
+                String key = GallerySelection.pairKey(p);
+                if (key == null) { displayRows.add(new GalleryRow(p)); continue; }
+                GalleryRow r = pairMap.get(key);
                 if (r == null) {
                     r = new GalleryRow(p);
-                    pairMap.put(p.baseName(), r);
+                    pairMap.put(key, r);
                     displayRows.add(r);
                 } else if (r.b == null && r.a.kind() != k) {
                     r.b = p; // 配对完成
@@ -1519,7 +1649,7 @@ public class MainActivity extends Activity {
             if (filterChips[i] == null) continue;
             boolean sel = filterMode == i;
             filterChips[i].setBackground(getDrawable(sel ? R.drawable.bg_btn_primary : R.drawable.bg_btn_ghost));
-            filterChips[i].setTextColor(sel ? Ui.ACCENT_TX : Ui.TEXT);
+            filterChips[i].setTextColor(sel ? ui.ACCENT_TX : ui.TEXT);
         }
         if (filterChips[FILTER_DATE] != null) {
             filterChips[FILTER_DATE].setText(filterMode == FILTER_DATE
@@ -1548,7 +1678,7 @@ public class MainActivity extends Activity {
     }
 
     private void phOverlayAddNote(String text) {
-        phOvList.addView(txt(text, 12, Ui.TEXT_DIM, false), wrapMargin(6));
+        phOvList.addView(txt(text, 12, ui.TEXT_DIM, false), wrapMargin(6));
     }
 
     private void phOverlayAddBtn(String label, boolean primary, final Runnable r) {
@@ -1880,9 +2010,9 @@ public class MainActivity extends Activity {
         // v0.2 实验开关：非 Z 系机型（profile=BASIC）默认锁定未验证的遥控功能，用户在此手动放行尝试
         expCheck = new CheckBox(this);
         expCheck.setText("实验：为非 Z 系机型开启全部遥控功能（LiveView/对焦/录像/参数调节，未验证）；同时显示连接页「格式化存储卡」高危入口");
-        expCheck.setTextColor(Ui.TEXT);
+        expCheck.setTextColor(ui.TEXT);
         expCheck.setTextSize(13);
-        expCheck.setButtonTintList(ColorStateList.valueOf(Ui.ACCENT));
+        expCheck.setButtonTintList(ColorStateList.valueOf(ui.ACCENT));
         expCheck.setChecked(prefs.getBoolean("remote_exp", false));
         expCheck.setOnCheckedChangeListener((b, checked) -> {
             prefs.edit().putBoolean("remote_exp", checked).apply();
@@ -1893,7 +2023,7 @@ public class MainActivity extends Activity {
         col.addView(expCheck, wrapMargin(8));
         diagScroll = new ScrollView(this);
         diagScroll.setBackground(getDrawable(R.drawable.bg_card));
-        diagTv = txt("", 11, Ui.TEXT_DIM, false);
+        diagTv = txt("", 11, ui.TEXT_DIM, false);
         diagTv.setTypeface(Typeface.MONOSPACE);
         diagScroll.addView(diagTv);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
@@ -1924,7 +2054,7 @@ public class MainActivity extends Activity {
         f.setBackground(getDrawable(R.drawable.bg_circle_btn));
         f.setClickable(true);
         ImageView iv = new ImageView(this);
-        iv.setImageDrawable(icon(iconRes, Ui.TEXT));
+        iv.setImageDrawable(icon(iconRes, ui.TEXT));
         f.addView(iv, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
         f.setTag(iv);
         return f;
@@ -1936,7 +2066,7 @@ public class MainActivity extends Activity {
         Object tag = btn.getTag();
         if (tag instanceof ImageView) {
             ImageView iv = (ImageView) tag;
-            if (iv.getDrawable() != null) iv.getDrawable().setTint(on ? Ui.ACCENT_TX : Ui.TEXT);
+            if (iv.getDrawable() != null) iv.getDrawable().setTint(on ? ui.ACCENT_TX : ui.TEXT);
         }
     }
 
@@ -2020,7 +2150,7 @@ public class MainActivity extends Activity {
     /** 录像 UI 状态（按钮图标 + 顶部 REC 红点计时）；onMovie 回调与 teardown 共用 */
     private void updateMovieUi(boolean recording) {
         if (movieIconIv != null) {
-            movieIconIv.setImageDrawable(icon(recording ? R.drawable.ic_stop : R.drawable.ic_rec, Ui.ERR));
+            movieIconIv.setImageDrawable(icon(recording ? R.drawable.ic_stop : R.drawable.ic_rec, ui.ERR));
         }
         if (rcRecTv == null) return;
         if (recording) {
@@ -2036,7 +2166,7 @@ public class MainActivity extends Activity {
 
     private View buildRemotePage() {
         FrameLayout pageRoot = new FrameLayout(this);
-        pageRoot.setBackgroundColor(Ui.BG);
+        pageRoot.setBackgroundColor(ui.BG);
 
         // —— 取景舞台（全幅）：画面按帧原始宽高比 FIT_CENTER 居中、余下纯黑 letterbox ——
         lvStage = new FrameLayout(this);
@@ -2050,7 +2180,7 @@ public class MainActivity extends Activity {
         hud = new HudView(this);
         lvStage.addView(hud, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        lvHintTv = txt("取景未开启\n点右侧开关开启取景；取景中点画面任意位置即点按对焦，双击画面可放大查看（捏合/拖动同样可用）", 13, Ui.TEXT_DIM, false);
+        lvHintTv = txt("取景未开启\n点右侧开关开启取景；取景中点画面任意位置即点按对焦，双击画面可放大查看（捏合/拖动同样可用）", 13, ui.TEXT_DIM, false);
         lvHintTv.setGravity(Gravity.CENTER);
         lvStage.addView(lvHintTv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2101,18 +2231,18 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams tblp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
         pageRoot.addView(topBar, tblp);
-        TextView backTv = txt("‹ 返回", 13, Ui.TEXT, true);
+        TextView backTv = txt("‹ 返回", 13, ui.TEXT, true);
         backTv.setBackground(getDrawable(R.drawable.bg_chip));
         backTv.setPadding(dp(10), dp(5), dp(10), dp(5));
         backTv.setClickable(true);
         backTv.setOnClickListener(v -> guarded("退出全屏", () -> showPage(0))); // 退出全屏：恢复框架/系统栏 + 既有切页 teardown 停取景
         rcBackBtn = backTv;
         topBar.addView(backTv);
-        rcTopSubTv = txt("电量 — · 剩余可拍 —", 11, Ui.TEXT_DIM, false);
+        rcTopSubTv = txt("电量 — · 剩余可拍 —", 11, ui.TEXT_DIM, false);
         LinearLayout.LayoutParams tslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         tslp.setMargins(dp(8), 0, dp(6), 0);
         topBar.addView(rcTopSubTv, tslp);
-        rcTopParamsTv = txt("参数 —", 11, Ui.TEXT, true);
+        rcTopParamsTv = txt("参数 —", 11, ui.TEXT, true);
         rcTopParamsTv.setGravity(Gravity.END);
         rcTopParamsTv.setContentDescription("打开相机参数");
         rcTopParamsTv.setOnClickListener(v -> setPanelOpen(!rcPanelOpen));
@@ -2138,14 +2268,14 @@ public class MainActivity extends Activity {
             direct.addView(control, dl);
         }
         topBar.addView(direct);
-        rcLvStateTv = txt("取景未开启", 11, Ui.ACCENT, false);
+        rcLvStateTv = txt("取景未开启", 11, ui.ACCENT, false);
         rcLvStateTv.setGravity(Gravity.END);
         LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lslp.setMargins(dp(6), 0, 0, 0);
         topBar.addView(rcLvStateTv, lslp);
-        rcRecTv = txt("REC 00:00", 12, Ui.ERR, true);
-        Drawable recDot = icon(R.drawable.ic_rec, Ui.ERR);
+        rcRecTv = txt("REC 00:00", 12, ui.ERR, true);
+        Drawable recDot = icon(R.drawable.ic_rec, ui.ERR);
         int rds = dp(11);
         recDot.setBounds(0, 0, rds, rds);
         rcRecTv.setCompoundDrawables(recDot, null, null, null);
@@ -2177,7 +2307,7 @@ public class MainActivity extends Activity {
         FrameLayout sizeBtn = new FrameLayout(this);
         sizeBtn.setBackground(getDrawable(R.drawable.bg_circle_btn));
         sizeBtn.setClickable(true);
-        railSizeTv = txt("尺寸", 10, Ui.TEXT, true);
+        railSizeTv = txt("尺寸", 10, ui.TEXT, true);
         railSizeTv.setGravity(Gravity.CENTER);
         sizeBtn.addView(railSizeTv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2214,7 +2344,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams bwlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         pageRoot.addView(bottomWrap, bwlp);
-        lvNoteTv = txt("", 11, Ui.ACCENT, false);
+        lvNoteTv = txt("", 11, ui.ACCENT, false);
         lvNoteTv.setGravity(Gravity.CENTER);
         lvNoteTv.setBackground(getDrawable(R.drawable.bg_chip));
         lvNoteTv.setPadding(dp(8), dp(3), dp(8), dp(3));
@@ -2223,7 +2353,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         nllp.gravity = Gravity.CENTER_HORIZONTAL;
         bottomWrap.addView(lvNoteTv, nllp);
-        rcStatusTv = txt("未连接相机（先到「连接」页连接）", 12, Ui.TEXT, false);
+        rcStatusTv = txt("未连接相机（先到「连接」页连接）", 12, ui.TEXT, false);
         rcStatusTv.setGravity(Gravity.CENTER);
         rcStatusTv.setBackground(getDrawable(R.drawable.bg_chip));
         rcStatusTv.setPadding(dp(10), dp(4), dp(10), dp(4));
@@ -2239,8 +2369,8 @@ public class MainActivity extends Activity {
         bottomWrap.addView(bottomBar);
         lastShotIv = new ImageView(this);
         lastShotIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        lastShotIv.setBackgroundColor(Ui.PANEL_ALT);
-        lastShotIv.setImageDrawable(icon(R.drawable.ic_badge_image, Ui.TEXT_DIM));
+        lastShotIv.setBackgroundColor(ui.PANEL_ALT);
+        lastShotIv.setImageDrawable(icon(R.drawable.ic_badge_image, ui.TEXT_DIM));
         lastShotIv.setOnClickListener(v -> showLastShotBig());
         bottomBar.addView(lastShotIv, new LinearLayout.LayoutParams(dp(54), dp(54)));
         bottomBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
@@ -2266,7 +2396,7 @@ public class MainActivity extends Activity {
         movie.setBackground(getDrawable(R.drawable.bg_circle_btn));
         movie.setClickable(true);
         movieIconIv = new ImageView(this);
-        movieIconIv.setImageDrawable(icon(R.drawable.ic_rec, Ui.ERR));
+        movieIconIv.setImageDrawable(icon(R.drawable.ic_rec, ui.ERR));
         movie.addView(movieIconIv, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
         movie.setOnClickListener(v -> guarded("录像", () -> { if (remote != null) remote.toggleMovie(); }));
         movieBtn = movie;
@@ -2288,7 +2418,7 @@ public class MainActivity extends Activity {
         for (int g : Filters.GROUP_ORDER) {
             List<Integer> idxs = Filters.indicesInGroup(g);
             if (idxs.isEmpty()) continue;
-            TextView gh = txt(Filters.GROUP_NAMES[g], 10, Ui.TEXT_DIM, true);
+            TextView gh = txt(Filters.GROUP_NAMES[g], 10, ui.TEXT_DIM, true);
             LinearLayout.LayoutParams ghlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             ghlp.setMargins(dp(10), 0, dp(2), 0);
@@ -2299,7 +2429,7 @@ public class MainActivity extends Activity {
         }
         fScroll.addView(fRow);
         filterBar.addView(fScroll);
-        TextView fNote = txt("监看滤镜仅预览，照片为相机原片，出片时套用高精度版", 10, Ui.TEXT_DIM, false);
+        TextView fNote = txt("监看滤镜仅预览，照片为相机原片，出片时套用高精度版", 10, ui.TEXT_DIM, false);
         LinearLayout.LayoutParams fnlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         fnlp.setMargins(0, dp(5), 0, 0);
@@ -2318,12 +2448,12 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         rhclp.setMargins(dp(26), 0, dp(26), 0);
         rcHintCard.setLayoutParams(rhclp);
-        rcHintCard.addView(txt("连接相机后，这里就是取景器：全屏实时取景、点按对焦、大快门拍摄与录像、右侧浮层开关（网格/直方图/监看滤镜/帧尺寸），底部上滑参数面板可调相机自报的全部参数，顶部还有电量与剩余张数。", 12, Ui.TEXT_DIM, false));
+        rcHintCard.addView(txt("连接相机后，这里就是取景器：全屏实时取景、点按对焦、大快门拍摄与录像、右侧浮层开关（网格/直方图/监看滤镜/帧尺寸），底部上滑参数面板可调相机自报的全部参数，顶部还有电量与剩余张数。", 12, ui.TEXT_DIM, false));
         Button rcGoConnect = btn("去连接相机", R.drawable.ic_wifi, true);
         rcGoConnect.setOnClickListener(v -> showPage(0));
         LinearLayout.LayoutParams rgclp = matchWrap(); rgclp.setMargins(0, dp(10), 0, 0);
         rcHintCard.addView(rcGoConnect, rgclp);
-        rcHintCard.addView(txt("不想等相机？出片不用连接：给手机里任意照片加 EXIF 水印边框、套滤镜。", 12, Ui.TEXT_DIM, false), wrapMargin(10));
+        rcHintCard.addView(txt("不想等相机？出片不用连接：给手机里任意照片加 EXIF 水印边框、套滤镜。", 12, ui.TEXT_DIM, false), wrapMargin(10));
         Button rcGoEdit = btn("挑一张照片出片", R.drawable.ic_edit, false);
         rcGoEdit.setOnClickListener(v -> openEditorImport());
         LinearLayout.LayoutParams rgelp = matchWrap(); rgelp.setMargins(0, dp(8), 0, 0);
@@ -2349,9 +2479,9 @@ public class MainActivity extends Activity {
         panel.addView(handle, hdlp);
         LinearLayout panHead = new LinearLayout(this);
         panHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView panTitle = txt("相机参数", 15, Ui.TEXT, true);
+        TextView panTitle = txt("相机参数", 15, ui.TEXT, true);
         panHead.addView(panTitle);
-        rcPanelSummaryTv = txt("电量 — · 剩余可拍 —", 12, Ui.TEXT_DIM, false);
+        rcPanelSummaryTv = txt("电量 — · 剩余可拍 —", 12, ui.TEXT_DIM, false);
         rcPanelSummaryTv.setGravity(Gravity.END);
         LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         pslp.setMargins(dp(10), 0, dp(8), 0);
@@ -2373,7 +2503,7 @@ public class MainActivity extends Activity {
         panHead.addView(panClose, pclp);
         LinearLayout.LayoutParams phlp = matchWrap(); phlp.setMargins(0, dp(8), 0, 0);
         panel.addView(panHead, phlp);
-        panel.addView(txt("下列为相机自报支持的全部属性（分组陈列）：可写的给「调整」（选项严格来自相机取值集合，写入后回读确认）；置灰项为相机报告只读或未提供，原因标在行尾。", 11, Ui.TEXT_DIM, false), wrapMargin(4));
+        panel.addView(txt("下列为相机自报支持的全部属性（分组陈列）：可写的给「调整」（选项严格来自相机取值集合，写入后回读确认）；置灰项为相机报告只读或未提供，原因标在行尾。", 11, ui.TEXT_DIM, false), wrapMargin(4));
         ScrollView panScroll = new ScrollView(this);
         LinearLayout panCol = new LinearLayout(this);
         panCol.setOrientation(LinearLayout.VERTICAL);
@@ -2387,26 +2517,26 @@ public class MainActivity extends Activity {
         LinearLayout ivHead = new LinearLayout(this);
         ivHead.setGravity(Gravity.CENTER_VERTICAL);
         ImageView ivIc = new ImageView(this);
-        ivIc.setImageDrawable(icon(R.drawable.ic_timer, Ui.ACCENT));
+        ivIc.setImageDrawable(icon(R.drawable.ic_timer, ui.ACCENT));
         ivHead.addView(ivIc, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView ivTitle = txt("间隔拍摄", 14, Ui.TEXT, true);
+        TextView ivTitle = txt("间隔拍摄", 14, ui.TEXT, true);
         LinearLayout.LayoutParams ivtlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ivtlp.setMargins(dp(8), 0, 0, 0);
         ivHead.addView(ivTitle, ivtlp);
         LinearLayout.LayoutParams ivhlp = matchWrap(); ivhlp.setMargins(0, dp(16), 0, 0);
         panCol.addView(ivHead, ivhlp);
-        panCol.addView(txt("按固定间隔自动遥控拍摄（前台服务保活，锁屏也能继续）。与照片页「拍完自动回传」同开可拍一张传一张。任一张拍摄失败会立刻报错并停下，不静默重试。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
+        panCol.addView(txt("按固定间隔自动遥控拍摄（前台服务保活，锁屏也能继续）。与照片页「拍完自动回传」同开可拍一张传一张。任一张拍摄失败会立刻报错并停下，不静默重试。", 12, ui.TEXT_DIM, false), wrapMargin(6));
         LinearLayout ivInputRow = new LinearLayout(this);
         ivInputRow.setGravity(Gravity.CENTER_VERTICAL);
-        ivInputRow.addView(txt("间隔（秒）", 13, Ui.TEXT_DIM, false));
+        ivInputRow.addView(txt("间隔（秒）", 13, ui.TEXT_DIM, false));
         ivSecEt = input("5", false);
         ivSecEt.setInputType(InputType.TYPE_CLASS_NUMBER);
         ivSecEt.setText("5");
         LinearLayout.LayoutParams islp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         islp.setMargins(dp(8), 0, 0, 0);
         ivInputRow.addView(ivSecEt, islp);
-        TextView ivCntLbl = txt("张数（0=无限）", 13, Ui.TEXT_DIM, false);
+        TextView ivCntLbl = txt("张数（0=无限）", 13, ui.TEXT_DIM, false);
         LinearLayout.LayoutParams icllp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         icllp.setMargins(dp(12), 0, 0, 0);
@@ -2421,7 +2551,7 @@ public class MainActivity extends Activity {
         ivBtn = btn("开始间隔拍摄", R.drawable.ic_timer, true);
         ivBtn.setOnClickListener(v -> guarded("间隔拍摄", this::onIntervalToggle));
         panCol.addView(ivBtn, wrapMargin(8));
-        ivStatusTv = txt("未开始", 12, Ui.TEXT_DIM, false);
+        ivStatusTv = txt("未开始", 12, ui.TEXT_DIM, false);
         panCol.addView(ivStatusTv, wrapMargin(6));
         rcPanel = panel;
         pageRoot.addView(panel);
@@ -2435,7 +2565,7 @@ public class MainActivity extends Activity {
         rcBigIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         rcBigOverlay.addView(rcBigIv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        rcBigNameTv = txt("", 12, Ui.TEXT, false);
+        rcBigNameTv = txt("", 12, ui.TEXT, false);
         rcBigNameTv.setGravity(Gravity.CENTER);
         rcBigNameTv.setBackground(getDrawable(R.drawable.bg_chip));
         rcBigNameTv.setPadding(dp(10), dp(5), dp(10), dp(5));
@@ -2458,7 +2588,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams ovlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         ovlp.setMargins(dp(22), 0, dp(22), 0);
-        ovTitleTv = txt("选择", 16, Ui.TEXT, true);
+        ovTitleTv = txt("选择", 16, ui.TEXT, true);
         ovCard.addView(ovTitleTv);
         ScrollView ovScroll = new ScrollView(this);
         ovList = new LinearLayout(this);
@@ -2499,7 +2629,15 @@ public class MainActivity extends Activity {
             movieBtn.setEnabled(mov);
             movieBtn.setAlpha(mov ? 1f : 0.35f);
         }
-        if (railLvBtn != null) railLvBtn.setEnabled(conn);
+        if (railLvBtn != null) {
+            boolean watch = conn && remote.featureAllowed(RemoteController.F_LIVEVIEW);
+            railLvBtn.setEnabled(watch);
+            railLvBtn.setAlpha(watch ? 1f : 0.35f);
+            if (conn && !watch && lvHintTv != null) {
+                lvHintTv.setText("这台相机在当前连接下未开放监看");
+                lvHintTv.setVisibility(View.VISIBLE);
+            }
+        }
         if (railSizeBtn != null) railSizeBtn.setEnabled(conn && lvSizeSupportedUi && lvSizeOptions.size() > 1);
         if (rcHintCardRef != null) rcHintCardRef.setVisibility(conn ? View.GONE : View.VISIBLE);
         updateTopSummary();
@@ -2608,7 +2746,7 @@ public class MainActivity extends Activity {
     }
 
     private void addLvFilterCapsule(LinearLayout row, final int catalogIdx, String label, boolean first) {
-        TextView c = txt(label, 12, Ui.TEXT, true);
+        TextView c = txt(label, 12, ui.TEXT, true);
         c.setGravity(Gravity.CENTER);
         c.setSingleLine(true);
         c.setPadding(dp(11), dp(6), dp(11), dp(6));
@@ -2627,7 +2765,7 @@ public class MainActivity extends Activity {
             if (c == null) continue;
             boolean on = (i - 1) == lvFilterIdx;
             c.setBackground(getDrawable(on ? R.drawable.bg_btn_primary : R.drawable.bg_btn_ghost));
-            c.setTextColor(on ? Ui.ACCENT_TX : Ui.TEXT);
+            c.setTextColor(on ? ui.ACCENT_TX : ui.TEXT);
         }
     }
 
@@ -2667,23 +2805,23 @@ public class MainActivity extends Activity {
         if (propItems.isEmpty()) {
             rcPanelBox.addView(txt(AppState.get().sessionReady()
                     ? "正在读取常用参数。点「刷新」可读取相机支持的其他参数。"
-                    : "连接相机后可查看和调整机身允许的参数。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
+                    : "连接相机后可查看和调整机身允许的参数。", 12, ui.TEXT_DIM, false), wrapMargin(6));
             return;
         }
         for (int g = 0; g < CamProps.GROUP_NAMES.length; g++) {
             List<RemoteController.PropItem> group = new ArrayList<>();
             for (RemoteController.PropItem it : propItems) if (it.def.group == g) group.add(it);
             if (group.isEmpty()) continue;
-            TextView gh = txt(CamProps.GROUP_NAMES[g], 13, Ui.ACCENT, true);
+            TextView gh = txt(CamProps.GROUP_NAMES[g], 13, ui.ACCENT, true);
             rcPanelBox.addView(gh, wrapMargin(g == CamProps.GROUP_EXPOSURE ? 2 : 12));
             for (final RemoteController.PropItem it : group) {
                 LinearLayout row = new LinearLayout(this);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 boolean avail = it.available();
-                TextView name = txt(it.def.name, 13, avail ? Ui.TEXT : Ui.TEXT_DIM, false);
+                TextView name = txt(it.def.name, 13, avail ? ui.TEXT : ui.TEXT_DIM, false);
                 row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                 TextView val = txt(avail ? it.currentText() : "—",
-                        13, avail ? Ui.TEXT : Ui.TEXT_DIM, true);
+                        13, avail ? ui.TEXT : ui.TEXT_DIM, true);
                 row.addView(val);
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2705,14 +2843,14 @@ public class MainActivity extends Activity {
                     } else {
                         String why = remote != null && remote.featureLockedByProfile(RemoteController.F_PROPS_WRITE)
                                 ? "未验证机型锁定（诊断页开实验开关后可调）" : "该功能已降级禁用";
-                        row.addView(txt(why, 11, Ui.TEXT_DIM, false), rlp);
+                        row.addView(txt(why, 11, ui.TEXT_DIM, false), rlp);
                     }
                 } else {
                     String why;
                     if (!avail) why = "相机未提供";
                     else if (!it.desc.writable()) why = "只读（相机报告不可写）";
                     else why = "只读（无取值集）";
-                    row.addView(txt(why, 11, Ui.TEXT_DIM, false), rlp);
+                    row.addView(txt(why, 11, ui.TEXT_DIM, false), rlp);
                 }
                 rcPanelBox.addView(row, wrapMargin(5));
                 if (it.def.code == PtpIpClient.PROP_DATETIME && avail && it.desc.curVal != null
@@ -2721,7 +2859,7 @@ public class MainActivity extends Activity {
                     int phoneYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR);
                     if (camYear > 0 && camYear < phoneYear) {
                         rcPanelBox.addView(txt("⚠ 相机时钟停在 " + camYear + " 年（手机为 " + phoneYear
-                                + " 年），照片的 EXIF 拍摄时间会全错。点上方『同步手机时间』即可一键对齐，不会自动修改。", 11, Ui.ACCENT, false), wrapMargin(3));
+                                + " 年），照片的 EXIF 拍摄时间会全错。点上方『同步手机时间』即可一键对齐，不会自动修改。", 11, ui.ACCENT, false), wrapMargin(3));
                     }
                 }
             }
@@ -2738,18 +2876,18 @@ public class MainActivity extends Activity {
     private void addAfAreaRow() {
         RemoteController.PropItem fm = findProp(PtpIpClient.PROP_FOCUS_METERING);
         String cur = fm != null && fm.available() ? fm.currentText() : "未读到（相机未报告 0x501C）";
-        rcPanelBox.addView(txt("当前对焦区域：" + cur + "。区域模式非单点时，相机可能自行修正点按对焦点。", 11, Ui.TEXT_DIM, false), wrapMargin(4));
+        rcPanelBox.addView(txt("当前对焦区域：" + cur + "。区域模式非单点时，相机可能自行修正点按对焦点。", 11, ui.TEXT_DIM, false), wrapMargin(4));
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         CheckBox cb = new CheckBox(this);
         cb.setChecked(prefs.getBoolean("af_auto_single", true));
-        cb.setButtonTintList(ColorStateList.valueOf(Ui.ACCENT));
+        cb.setButtonTintList(ColorStateList.valueOf(ui.ACCENT));
         cb.setOnCheckedChangeListener((bv, checked) -> {
             prefs.edit().putBoolean("af_auto_single", checked).apply();
             if (remote != null) remote.setAutoSinglePoint(checked);
         });
         row.addView(cb);
-        row.addView(txt("点按对焦前自动切换为单点 AF（仅当相机区域模式可可靠识别时）", 12, Ui.TEXT, false),
+        row.addView(txt("点按对焦前自动切换为单点 AF（仅当相机区域模式可可靠识别时）", 12, ui.TEXT, false),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         rcPanelBox.addView(row, wrapMargin(2));
     }
@@ -2770,7 +2908,7 @@ public class MainActivity extends Activity {
         String what = fRo && sRo ? "光圈与快门" : fRo ? "光圈" : "快门";
         String note = "提示：当前为 " + CamProps.format(PtpIpClient.PROP_EXPOSURE_PROGRAM, mode.desc.curVal)
                 + " 挡，" + what + "由相机自动决定（相机报告为只读）；切到 A/S/M 挡后，若相机报告可写即可在此调节（以相机实际报告为准）。";
-        rcPanelBox.addView(txt(note, 11, Ui.ACCENT, false), wrapMargin(6));
+        rcPanelBox.addView(txt(note, 11, ui.ACCENT, false), wrapMargin(6));
     }
 
     /** 参数选择弹层：选项严格来自相机 desc（枚举原样列全；范围型按步进生成并封顶） */
@@ -2789,7 +2927,7 @@ public class MainActivity extends Activity {
             for (long v = min; v <= max; v += step) opts.add(new PtpIpClient.PropValue(d.datatype, v));
         }
         if (opts.isEmpty()) {
-            ovList.addView(txt("相机未给出可选值集合，无法调节。", 13, Ui.TEXT_DIM, false), wrapMargin(8));
+            ovList.addView(txt("相机未给出可选值集合，无法调节。", 13, ui.TEXT_DIM, false), wrapMargin(8));
         }
         for (final PtpIpClient.PropValue pv : opts) {
             boolean cur = d.curVal != null && pv.datatype == PtpIpClient.DTC_STR
@@ -2827,7 +2965,7 @@ public class MainActivity extends Activity {
             if (!monitorFramePosted.compareAndSet(false, true)) return;
             runOnUiThread(() -> {
                 monitorFramePosted.set(false);
-                if (currentPage != 2 || remote == null || !remote.isLiveViewOn() || isDestroyed()) return;
+                if (!visibleToUser || currentPage != 2 || remote == null || !remote.isLiveViewOn() || uiClosed) return;
                 if (bmp.getWidth() != lvFrameW || bmp.getHeight() != lvFrameH) {
                     lvFrameW = bmp.getWidth(); lvFrameH = bmp.getHeight();
                     resetLvZoom(); // 帧尺寸/比例变了（如切了尺寸档），旧放大变换不再对位，重置回 1×
@@ -2957,7 +3095,7 @@ public class MainActivity extends Activity {
             if (rcBigOverlay != null) rcBigOverlay.setVisibility(View.GONE);
             lastShotBmp = null;
             lastShotName = "";
-            if (lastShotIv != null) lastShotIv.setImageDrawable(icon(R.drawable.ic_badge_image, Ui.TEXT_DIM));
+            if (lastShotIv != null) lastShotIv.setImageDrawable(icon(R.drawable.ic_badge_image, ui.TEXT_DIM));
             updateMovieUi(false);
             setRailOn(railLvBtn, false);
             setRailOn(railGridBtn, gridOn);
@@ -2984,17 +3122,17 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         clp.setMargins(dp(22), 0, dp(22), 0);
-        updTitleTv = txt("发现新版本", 16, Ui.TEXT, true);
+        updTitleTv = txt("发现新版本", 16, ui.TEXT, true);
         card.addView(updTitleTv);
-        updNotesTv = txt("", 12, Ui.TEXT_DIM, false);
+        updNotesTv = txt("", 12, ui.TEXT_DIM, false);
         card.addView(updNotesTv, wrapMargin(8));
         updBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         updBar.setMax(100);
-        updBar.setProgressTintList(ColorStateList.valueOf(Ui.ACCENT));
+        updBar.setProgressTintList(ColorStateList.valueOf(ui.ACCENT));
         updBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams ublp = matchWrap(); ublp.setMargins(0, dp(10), 0, 0);
         card.addView(updBar, ublp);
-        updStatusTv = txt("", 12, Ui.TEXT_DIM, false);
+        updStatusTv = txt("", 12, ui.TEXT_DIM, false);
         updStatusTv.setVisibility(View.GONE);
         card.addView(updStatusTv, wrapMargin(6));
         LinearLayout btnRow = new LinearLayout(this);
@@ -3177,9 +3315,9 @@ public class MainActivity extends Activity {
     private void setCapsule(boolean on, String text) {
         runOnUiThread(() -> {
             capsule.setBackground(getDrawable(on ? R.drawable.bg_capsule_on : R.drawable.bg_capsule_off));
-            capsuleIcon.setImageDrawable(icon(R.drawable.ic_wifi, on ? Ui.ACCENT : Ui.TEXT_DIM));
+            capsuleIcon.setImageDrawable(icon(R.drawable.ic_wifi, on ? ui.ACCENT : ui.TEXT_DIM));
             capsuleText.setText(text);
-            capsuleText.setTextColor(on ? Ui.TEXT : Ui.TEXT_DIM);
+            capsuleText.setTextColor(on ? ui.TEXT : ui.TEXT_DIM);
             if (importShortcut != null) importShortcut.setEnabled(on);
             if (monitorShortcut != null) monitorShortcut.setEnabled(on);
         });
@@ -3205,45 +3343,89 @@ public class MainActivity extends Activity {
                 return;
             }
         }
-        int port = 15740;
-        try { port = Integer.parseInt(portS); } catch (Exception ignore) {}
-
-        if (staMode) {
-            if (host.isEmpty()) { Toast.makeText(this, "先填相机 IP", Toast.LENGTH_SHORT).show(); return; }
-            setStatus("STA 模式连接 " + host + ":" + port + " …", Ui.TEXT_DIM);
-            final int fp = port;
-            bg.execute(() -> doPtpConnect(null, host, fp));
+        final int port;
+        try {
+            port = portS.isEmpty() ? PtpIpClient.DEFAULT_PORT : Integer.parseInt(portS);
+            if (port < 1 || port > 65535) throw new NumberFormatException();
+        } catch (NumberFormatException e) {
+            setStatus("端口应为 1 到 65535", ui.ERR);
             return;
         }
-        // AP 模式
-        if (Build.VERSION.SDK_INT >= 29) {
-            if (ssid.isEmpty()) { Toast.makeText(this, "先填相机 SSID", Toast.LENGTH_SHORT).show(); return; }
-            setStatus("正在请求连接相机热点…（系统弹窗请确认）", Ui.TEXT_DIM);
-            AppState.get().wifi.connect(ssid, pass, new CameraWifi.Callback() {
-                @Override public void onAvailable(Network network) {
-                    bg.execute(() -> {
-                        if (network.equals(AppState.get().wifi.getNetwork()))
-                            doPtpConnect(network, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT);
-                    });
-                }
-                @Override public void onLost() {
-                    setCapsule(false, "未连接（热点丢失）");
-                    setStatus("相机热点连接丢失", Ui.ERR);
-                }
-                @Override public void onUnavailable(String reason) {
-                    setStatus(reason, Ui.ERR);
-                }
-            });
-        } else {
-            // 低版本：用户已在系统设置手动连热点（或默认网络即相机 AP），直连默认地址
-            setStatus("低版本直连 " + PtpIpClient.DEFAULT_HOST + " …", Ui.TEXT_DIM);
-            Network n = AppState.get().wifi.findWifiNetwork();
-            bg.execute(() -> doPtpConnect(n, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT));
+        final boolean adapterMode = wuCheck.isChecked();
+        if (staMode) {
+            if (host.isEmpty()) { setStatus("先填相机显示的 IP", ui.ERR); return; }
+            long stamp = beginConnection("正在连接同一局域网内的相机…");
+            if (stamp != 0) submitConnection(stamp, null, host, port, adapterMode);
+            return;
         }
+        if (Build.VERSION.SDK_INT < 29) {
+            Network n = AppState.get().wifi.findWifiNetwork(PtpIpClient.DEFAULT_HOST);
+            if (n == null) { setStatus("先在系统 Wi-Fi 设置连接相机热点", ui.ERR); return; }
+            long stamp = beginConnection("正在连接系统 Wi-Fi 上的相机…");
+            if (stamp != 0) submitConnection(stamp, n, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT, adapterMode);
+            return;
+        }
+        if (ssid.isEmpty()) { setStatus("先填相机屏上的 Wi-Fi 名称", ui.ERR); return; }
+        long stamp = beginConnection("请接受系统弹出的相机 Wi-Fi 连接请求");
+        if (stamp == 0) return;
+        AppState.get().wifi.connect(ssid, pass, new CameraWifi.Callback() {
+            @Override public void onAvailable(Network network) {
+                if (connectionFlow.current(stamp) && network.equals(AppState.get().wifi.getNetwork()))
+                    submitConnection(stamp, network, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT, adapterMode);
+            }
+            @Override public void onLost() {
+                runOnUiThread(() -> {
+                    if (!connectionFlow.current(stamp) || uiClosed) return;
+                    if (connectionFlow.busy()) connectionFlow.cancel();
+                    updateConnectionControls();
+                    setCapsule(false, "热点连接已断开");
+                    setStatus("请重新开启相机 Wi-Fi，再点连接", ui.ERR);
+                });
+            }
+            @Override public void onUnavailable(String reason) {
+                runOnUiThread(() -> {
+                    if (!connectionFlow.current(stamp) || uiClosed) return;
+                    connectionFlow.finish(stamp);
+                    updateConnectionControls();
+                    setStatus(reason, ui.ERR);
+                });
+            }
+        });
     }
 
-    private void doPtpConnect(Network network, String host, int port) {
+    private long beginConnection(String status) {
+        long stamp = connectionFlow.start();
+        if (stamp == 0) return 0;
+        galleryFlow.cancel();
+        failedTransferJobs.clear();
+        updateRetryTransfers();
+        setStatus(status, ui.TEXT_DIM);
+        updateConnectionControls();
+        return stamp;
+    }
+
+    private void updateConnectionControls() {
+        if (uiClosed || connectBtn == null) return;
+        boolean busy = connectionFlow.busy(), ready = !busy && AppState.get().sessionReady();
+        connectBtn.setEnabled(!busy);
+        connectBtn.setText(busy ? "连接中…" : ready ? "重新连接" : "连接相机");
+        disconnectBtn.setText(busy ? "取消连接" : "断开");
+        CameraCapabilities c = AppState.get().capabilities;
+        boolean canRead = ready && (c == null || c.files);
+        if (importShortcut != null) importShortcut.setEnabled(canRead);
+        if (monitorShortcut != null) monitorShortcut.setEnabled(ready && (c == null || c.watch || c.props));
+        if (readPhotosBtn != null) readPhotosBtn.setEnabled(canRead && !galleryFlow.busy());
+    }
+
+    private void submitConnection(long stamp, Network network, String host, int port, boolean adapterMode) {
+        if (!connectionFlow.claim(stamp) || uiClosed) return;
+        bg.execute(() -> doPtpConnect(stamp, network, host, port, adapterMode));
+    }
+
+    private void doPtpConnect(long stamp, Network network, String host, int port, boolean adapterMode) {
+        if (!connectionFlow.current(stamp) || uiClosed) return;
         AppState st = AppState.get();
+        PtpIpClient pending = null;
         try {
             // v0.6.1 审计（AP/STA 路径差异）：STA（network==null）必须走局域网默认路由——
             // 若进程还绑在上一次 AP 会话的相机热点 Network 上（bindProcessToNetwork），默认 Socket 会被
@@ -3256,42 +3438,73 @@ public class MainActivity extends Activity {
             } else {
                 Diag.op("PTPIP", "连接模式=AP（相机热点）：Socket 经相机热点 Network 创建，目标 " + host + ":" + port);
             }
-            if (st.client != null) { try { st.client.disconnect(); } catch (Exception ignore) {} }
+            PtpIpClient previous = st.client;
+            st.client = null;
+            teardownRemote();
+            if (previous != null) { DownloadService.cancelQueued(previous); previous.disconnect(); }
+            if (!connectionFlow.current(stamp) || uiClosed) return;
             synchronized (infoQueue) { infoGen++; infoQueue.clear(); }
             st.resetSession();
             runOnUiThread(() -> { rebuildDisplay(); updateSelInfo(); });
             PtpIpClient client = new PtpIpClient(initiatorGuid(), "QingmuTuchuan");
+            pending = client;
             st.client = client;
             st.network = network;
             client.setConnectionListener(reason -> {
-                if (st.client != client) return;
+                if (st.client != client || !connectionFlow.current(stamp) || uiClosed) return;
                 // v0.6.2：断线回调在 PTP 线程上执行——全程兜底；连接层出问题只许回连接页 + 中文提示，
                 // 禁止任何 finish 式退出（v0.6.1 起全仓无连接触发的 finish，此回调是唯一断线入口，一并加固）
                 try {
-                    setCapsule(false, "连接已断开");
-                    setStatus("连接断开：" + reason + "（下载中会自动重连）", Ui.ERR);
                     runOnUiThread(() -> {
-                        if (st.client != client || client.isConnected()) return;
-                        if (currentPage == 2) showPage(0);
-                        Toast.makeText(MainActivity.this, "连接已断开：" + reason, Toast.LENGTH_LONG).show();
+                        if (st.client != client || client.isConnected() || uiClosed
+                                || !connectionFlow.current(stamp)) return;
+                        setCapsule(false, "连接已断开");
+                        setStatus("连接已断开；传输中的文件会尝试重连", ui.ERR);
+                        if (currentPage == 2) {
+                            lvImage.setImageDrawable(null);
+                            lvHintTv.setText("相机已断开，从左上角返回重新连接");
+                            lvHintTv.setVisibility(View.VISIBLE);
+                        }
+                        refreshRemoteEnabled();
+                        updateConnectionControls();
                     });
                 } catch (Throwable t) {
                     Diag.op("GUARD", "断线回调处理异常已拦截（App 未退出）：" + t);
                 }
             });
-            setStatus("PTP/IP 握手中…", Ui.TEXT_DIM);
+            setStatus("PTP/IP 握手中…", ui.TEXT_DIM);
             client.connect(network, host, port);
             client.openSession();
             PtpIpClient.DeviceInfo di = client.getDeviceInfo();
-            CameraProfile profile = CameraProfile.match(di.model, wuCheck.isChecked());
-            client.applyProfile(profile);
+            if (!connectionFlow.current(stamp) || uiClosed) return;
+            CameraProfile profile = CameraProfile.match(di.model, adapterMode);
+            CameraCapabilities capabilities = new CameraCapabilities(di, profile);
+            if (!capabilities.nikon) {
+                profile = CameraProfile.DEFAULT;
+                capabilities = new CameraCapabilities(di, profile);
+            }
+            final CameraProfile selectedProfile = profile;
+            client.applyProfile(selectedProfile);
             st.deviceInfo = di;
-            st.profile = profile;
-            st.battery = client.getBatteryLevel();
-            int[] sids = client.getStorageIds();
+            st.profile = selectedProfile;
+            st.capabilities = capabilities;
+            st.battery = capabilities.props ? client.getBatteryLevel() : -1;
+            int[] sids = new int[0];
+            if (capabilities.files) {
+                try { sids = client.getStorageIds(); }
+                catch (PtpIpClient.PtpException e) {
+                    if (!client.isConnected()) throw e;
+                    Diag.op("PTP", "相机未提供特定存储列表，导入时可尝试标准全通配：" + e.getMessage());
+                }
+            }
             if (sids.length > 0) {
                 st.storageId = sids[0];
-                PtpIpClient.StorageInfo si = client.getStorageInfo(sids[0]);
+                PtpIpClient.StorageInfo si;
+                try { si = client.getStorageInfo(sids[0]); }
+                catch (PtpIpClient.PtpException e) {
+                    if (!client.isConnected()) throw e;
+                    si = new PtpIpClient.StorageInfo();
+                }
                 st.storageDesc = (si.description != null && !si.description.isEmpty()) ? si.description : "存储卡";
                 // v0.6.3：ObjectInfo 缓存键（描述+卷标+总容量）——同卡重复连接命中、换卡天然换键
                 st.storageIdentity = st.storageDesc + "|"
@@ -3301,21 +3514,20 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> devStorageTv.setText("存储卡：" + storageLine));
                 if (sids.length > 1) Diag.op("PTP", "共 " + sids.length + " 个存储，v0.1 先用第一个");
             }
+            if (!connectionFlow.current(stamp) || uiClosed || !client.isConnected()) return;
             final String model = (di.manufacturer + " " + di.model).trim();
             runOnUiThread(() -> {
+                if (!connectionFlow.current(stamp) || uiClosed) return;
                 devModelTv.setText("型号：" + model + "（序列号 " + di.serial + "）");
                 devFwTv.setText("固件：" + di.version);
                 devBatteryTv.setText("电量：" + (st.battery >= 0 ? st.battery + "%" : "—"));
-                profileTv.setText("机型 profile：" + profile.id + "（" + profile.note + "）");
+                profileTv.setText(cameraCapabilityText(st));
             });
             setCapsule(true, "已连接 · " + (client.getCameraName().isEmpty() ? model : client.getCameraName()));
             // v0.2：装配遥控中枢（查帧尺寸档、自动读一次状态面板）；失败只记诊断，不影响图传主链路
             try {
                 teardownRemote();
-                remote = new RemoteController(client, profile, prefs.getBoolean("remote_exp", false), remoteUi);
-                remote.setAutoSinglePoint(prefs.getBoolean("af_auto_single", true)); // v0.5.1：面板复选框的持久化值
-                remote.setStorageId(st.storageId);
-                remote.setSupportedPropCodes(di.devicePropertiesSupported); // v0.5：相机自报属性全集 → 参数面板全量枚举
+                installRemote(st, client);
                 // Connect without waiting on a camera-wide parameter crawl. Entering Monitor reads key controls;
                 // the rest load on demand from its parameter drawer.
 
@@ -3329,41 +3541,74 @@ public class MainActivity extends Activity {
                 Diag.op("REMOTE", "遥控中枢装配失败（图传不受影响）：" + e.getMessage());
             }
             if (!client.isEventChannelOk()) {
-                setStatus("已连接（功能受限：事件通道未建立，纯命令通道模式）", Ui.ACCENT);
+                setStatus("已连接，可手动导入；自动回传需相机事件通道", ui.ACCENT);
             } else {
-                setStatus("已连接，可以读取照片", Ui.OK);
+                setStatus("已连接，可导入原片或打开监看", ui.OK);
             }
+            pending = null; // ownership passed to the active session
         } catch (Exception e) {
             Diag.op("PTPIP", "连接失败：" + e.getMessage());
-            setStatus("连接失败：" + e.getMessage() + "（细节见诊断页）", Ui.ERR);
-            if (st.client != null) { st.client.disconnect(); st.client = null; }
-            st.resetSession();
-            setCapsule(false, "未连接");
+            if (connectionFlow.current(stamp) && !uiClosed) {
+                setStatus("连接失败：" + e.getMessage() + "（细节见诊断页）", ui.ERR);
+                setCapsule(false, "未连接");
+            }
+        } finally {
+            if (pending != null) {
+                if (st.client == pending) { st.client = null; st.network = null; st.resetSession(); }
+                pending.disconnect();
+            }
+            connectionFlow.finish(stamp);
+            runOnUiThread(() -> { updateConnectionControls(); if (!uiClosed) refreshRemoteEnabled(); });
         }
     }
 
+    private void installRemote(AppState st, PtpIpClient client) {
+        if (client == null || st.deviceInfo == null) return;
+        RemoteController controller = new RemoteController(client, st.profile, prefs.getBoolean("remote_exp", false), remoteUi);
+        controller.setCapabilities(st.capabilities);
+        controller.setAutoSinglePoint(prefs.getBoolean("af_auto_single", true));
+        controller.setPreviewVisible(visibleToUser && currentPage == 2);
+        controller.setStorageId(st.storageId);
+        controller.setSupportedPropCodes(st.deviceInfo.devicePropertiesSupported);
+        remote = controller;
+    }
+
+    private String cameraCapabilityText(AppState st) {
+        CameraCapabilities c = st.capabilities;
+        if (c == null) return st.profile.id;
+        return "原片导入 " + CameraCapabilities.label(c.files) + " · 监看 " + CameraCapabilities.label(c.watch)
+                + " · 相机参数 " + CameraCapabilities.label(c.props) + "\n"
+                + (c.nikon ? "尼康配置：" + st.profile.id : "通用 PTP：仅开放机身报告的标准能力");
+    }
+
     private void onDisconnectClicked() {
-        // v0.6.3：断开即作废按需识别队列（工作线程会在代次/连接检查处停下）
+        connectionFlow.cancel();
+        galleryFlow.cancel();
         synchronized (infoQueue) { infoGen++; infoQueue.clear(); }
+        AppState st = AppState.get();
+        PtpIpClient previous = st.client;
+        st.client = null; // queued transfers stop at their camera-identity guard
+        if (previous != null) DownloadService.cancelQueued(previous);
+        st.network = null;
+        st.wifi.disconnect();
+        st.resetSession();
+        failedTransferJobs.clear();
+        photoLoadNote = null;
+        setCapsule(false, "未连接");
+        setStatus("已断开", ui.TEXT_DIM);
+        devModelTv.setText("型号：—");
+        devFwTv.setText("固件：—");
+        devBatteryTv.setText("电量：—");
+        devStorageTv.setText("存储卡：—");
+        profileTv.setText("");
+        updateConnectionControls();
+        updateRetryTransfers();
+        rebuildDisplay();
+        updateSelInfo();
+        updateAutoUi();
         bg.execute(() -> {
             teardownRemote();
-            AppState st = AppState.get();
-            if (st.client != null) { try { st.client.disconnect(); } catch (Exception ignore) {} st.client = null; }
-            st.wifi.disconnect();
-            st.network = null;
-            st.resetSession();
-            runOnUiThread(() -> {
-                setCapsule(false, "未连接");
-                setStatus("已断开", Ui.TEXT_DIM);
-                devModelTv.setText("型号：—");
-                devFwTv.setText("固件：—");
-                devBatteryTv.setText("电量：—");
-                devStorageTv.setText("存储卡：—");
-                profileTv.setText("");
-                rebuildDisplay();
-                updateSelInfo();
-                updateAutoUi();
-            });
+            if (previous != null) previous.disconnect();
         });
     }
 
@@ -3371,8 +3616,19 @@ public class MainActivity extends Activity {
 
     private void loadPhotos() {
         AppState st = AppState.get();
-        if (!st.sessionReady()) { Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show(); return; }
+        if (connectionFlow.busy() || !st.sessionReady()) { Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show(); return; }
+        if (st.capabilities != null && !st.capabilities.files) {
+            Toast.makeText(this, "这条连接未开放机内文件访问", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final PtpIpClient client = st.client;
+        final int storageId = st.storageId;
+        final String storage = st.storageIdentity;
+        final long stamp = galleryFlow.start();
         showPage(1);
+        if (stamp == 0) return;
+        updateConnectionControls();
+        if (galleryRefresh != null) galleryRefresh.setEnabled(false);
         selInfoTv.setText("正在读取照片列表…");
         // 新一轮列表 = 按需识别换代：旧队列作废（旧工作线程会在代次检查处自行退出）
         synchronized (infoQueue) {
@@ -3380,9 +3636,10 @@ public class MainActivity extends Activity {
             infoQueue.clear();
             infoFetchedOk = 0; infoFetchedFail = 0; infoFolderFound = 0;
         }
-        infoStorageKey = st.storageIdentity;
+        infoStorageKey = storage;
         bg.execute(() -> {
             try {
+                if (!galleryFlow.current(stamp) || st.client != client || uiClosed) return;
                 // v0.6.3 按需识别 + 跨会话缓存（Z 30 诊断定性：5505 个对象 × 约 55ms/项逐项串行 ≈ 7 分钟，
                 // 是全量回填的物理总和、不是超时也不是故障；Z fc 仅 69 张故十几秒无感）：
                 // 枚举仍以 format=0 一次拿全句柄（RAW 需要）；信息来源三路——
@@ -3395,30 +3652,23 @@ public class MainActivity extends Activity {
                 int[] handles = null;
                 PtpIpClient.PtpException specErr = null;
                 try {
-                    handles = st.client.getObjectHandles(st.storageId, 0, 0);
+                    handles = client.getObjectHandles(storageId != 0 ? storageId : 0xFFFFFFFF, 0, 0);
                 } catch (PtpIpClient.PtpException e) {
                     specErr = e;
                 }
-                if (handles == null || handles.length == 0) {
+                if (handles == null && storageId == 0) throw specErr;
+                if (storageId != 0 && (handles == null || handles.length == 0)) {
                     // 仅在第一次枚举失败/回 0 时才走全通配二次枚举；已返回句柄时禁止（防慢失败翻倍）
                     Diag.op("PTP", "指定存储枚举" + (handles == null
                             ? "失败 rc=0x" + Integer.toHexString(specErr.responseCode)
                             : "返回 0 个对象") + "，降级以全通配（storage=0xFFFFFFFF）重试一次");
                     try {
-                        int[] wild = st.client.getObjectHandles(0xFFFFFFFF, 0, 0);
+                        int[] wild = client.getObjectHandles(0xFFFFFFFF, 0, 0);
                         if (handles == null || wild.length > 0) handles = wild;
                     } catch (PtpIpClient.PtpException e2) {
                         Diag.op("PTP", "通配枚举同样失败 rc=0x" + Integer.toHexString(e2.responseCode));
                         if (handles == null) {
-                            photoLoadNote = "读取照片列表失败（码 0x" + Integer.toHexString(e2.responseCode)
-                                    + "）：相机没有返回照片清单，细节见诊断页；可断开重连后再试。";
-                            st.photos.clear();
-                            runOnUiThread(() -> {
-                                rebuildDisplay(); updateSelInfo(); updateAutoUi();
-                                Toast.makeText(this, "读取照片列表失败（码 0x"
-                                        + Integer.toHexString(e2.responseCode) + "），见诊断页", Toast.LENGTH_LONG).show();
-                            });
-                            return;
+                            throw e2; // leave the last usable list intact; refresh is retryable here
                         }
                     }
                 }
@@ -3427,7 +3677,7 @@ public class MainActivity extends Activity {
                 Diag.op("PTP", "列表加载[1/3 枚举句柄]：共 " + totalHandles + " 个，耗时 " + enumMs + "ms");
 
                 // ---- 缓存应用：命中完整渲染 / 已知文件夹剔除 / 未命中骨架待识别（句柄倒序，新照片先上墙） ----
-                final String skey = st.storageIdentity;
+                final String skey = storage;
                 List<PhotoItem> list = new ArrayList<>();
                 int cacheHit = 0, folderSkip = 0, pending = 0;
                 int cntImg = 0, cntOther = 0;
@@ -3453,8 +3703,6 @@ public class MainActivity extends Activity {
                     }
                     list.add(item);
                 }
-                st.photos.clear();
-                st.photos.addAll(list);
                 final int pendingFinal = pending;
                 Diag.op("PTP", "列表加载[2/3 信息来源]：缓存命中 " + cacheHit + " / 待按需识别 " + pending
                         + " / 占位 0（识别失败时才产生）"
@@ -3463,13 +3711,9 @@ public class MainActivity extends Activity {
                 Diag.op("PTP", "列表加载[3/3 对象构成]（缓存已知部分）：图片 " + cntImg + " / 文件夹 " + folderSkip
                         + " / 其他 " + cntOther + " / 待识别 " + pending
                         + "（缩略图仍按可视区懒加载；信息只取可视区及前后各一屏，不再全量回填）");
-                if (list.isEmpty()) {
-                    photoLoadNote = totalHandles == 0
-                            ? "相机返回 0 个对象：卡上没有照片，或当前连接方式下相机未开放照片访问（可换另一种连接方式再试）；细节见诊断页。"
-                            : "相机返回 " + totalHandles + " 个对象，但全部是文件夹、没有照片文件；细节见诊断页。";
-                } else {
-                    photoLoadNote = null;
-                }
+                final String emptyNote = !list.isEmpty() ? null : totalHandles == 0
+                        ? "相机没有返回照片。可检查卡内照片或换连接方式，然后点刷新。"
+                        : "该存储只返回了文件夹，未找到可导入的原片。";
                 int dlCount = 0;
                 for (PhotoItem p : list) if (p.downloaded) dlCount++;
                 Diag.op("PTP", "照片列表就绪：" + list.size() + " 张（其中已下载 " + dlCount + " 张，据已下载记录 "
@@ -3477,15 +3721,27 @@ public class MainActivity extends Activity {
                         + (pendingFinal > 0 ? "；另有 " + pendingFinal + " 张待滚动到可视区时逐张识别" : "；全部信息已就绪（缓存命中）"));
                 InfoCache.flush();
                 runOnUiThread(() -> {
+                    if (uiClosed || !galleryFlow.current(stamp) || st.client != client) return;
+                    st.replacePhotos(list);
+                    photoLoadNote = emptyNote;
                     rebuildDisplay(); updateSelInfo(); updateAutoUi();
-                    enqueueInfoAroundVisible(); // 已在可视区的条目立即入队识别（getView 绑定也会入队，双保险）
+                    galleryFlow.finish(stamp);
+                    enqueueInfoAroundVisible();
                 });
             } catch (Exception e) {
                 Diag.op("PTP", "读取照片失败：" + e.getMessage());
-                photoLoadNote = "读取照片失败：" + e.getMessage() + "（细节见诊断页）";
                 runOnUiThread(() -> {
-                    rebuildDisplay(); updateSelInfo();
-                    Toast.makeText(this, "读取失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+                    if (uiClosed || !galleryFlow.current(stamp) || st.client != client) return;
+                    photoLoadNote = "读取照片失败，点「刷新」重试。详细原因见诊断页。";
+                    updatePhotosEmptyState();
+                    Toast.makeText(this, photoLoadNote, Toast.LENGTH_SHORT).show();
+                });
+            } finally {
+                runOnUiThread(() -> {
+                    if (uiClosed || !galleryFlow.current(stamp)) return;
+                    galleryFlow.finish(stamp);
+                    updateSelInfo();
+                    updateConnectionControls();
                 });
             }
         });
@@ -3503,6 +3759,7 @@ public class MainActivity extends Activity {
     /** 入队一个待识别条目（重复入队无副作用）；在任意线程可调 */
     private void enqueueInfo(PhotoItem item) {
         if (item == null || !item.infoPending) return;
+        if (uiClosed || galleryFlow.busy() || !visibleToUser) return;
         synchronized (infoQueue) { infoQueue.add(item.handle); }
         kickInfoWorker();
     }
@@ -3552,15 +3809,15 @@ public class MainActivity extends Activity {
                 while (true) {
                     Integer h;
                     synchronized (infoQueue) {
-                        if (gen != infoGen || infoQueue.isEmpty()) break;
+                        if (!visibleToUser || gen != infoGen || infoQueue.isEmpty()) break;
                         java.util.Iterator<Integer> it = infoQueue.iterator();
                         h = it.next(); it.remove();
                     }
                     PhotoItem item = findPhoto(h);
                     if (item == null || !item.infoPending) continue;
                     PtpIpClient client = st.client;
-                    if (client == null || !client.isConnected()) break; // 断线即停，条目保持待识别
-                    lastReconnectTryMs = fetchOneInfo(st, client, item, lastReconnectTryMs);
+                    if (client != client0 || client == null || !client.isConnected()) break; // 断线即停，条目保持待识别
+                    lastReconnectTryMs = fetchOneInfo(st, client, item, lastReconnectTryMs, gen);
                     long nowMs = System.currentTimeMillis();
                     if (nowMs - lastUiMs > 600) { // 节流刷新，识别结果陆续上墙
                         lastUiMs = nowMs;
@@ -3579,7 +3836,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> { rebuildDisplay(); updateSelInfo(); });
                 // 收尾竞态兜底：finally 期间新入队的条目再踢一脚
                 synchronized (infoQueue) {
-                    if (gen == infoGen && !infoQueue.isEmpty()) kickInfoWorker();
+                    if (!uiClosed && visibleToUser && AppState.get().sessionReady() && !infoQueue.isEmpty()) kickInfoWorker();
                 }
             }
         });
@@ -3590,7 +3847,8 @@ public class MainActivity extends Activity {
      * IO 型先按节流重连再重试）；成功写缓存，文件夹剔除并缓存结论，失败走 v0.6.1 占位机制。
      * 返回更新后的 lastReconnectTryMs。
      */
-    private long fetchOneInfo(AppState st, PtpIpClient client, PhotoItem item, long lastReconnectTryMs) {
+    private long fetchOneInfo(AppState st, PtpIpClient client, PhotoItem item, long lastReconnectTryMs, int gen) {
+            final String storageKey = infoStorageKey;
             PtpIpClient.ObjectInfo oi = null;
             Exception fail = null;
             try {
@@ -3599,7 +3857,8 @@ public class MainActivity extends Activity {
                 boolean ioDead = e1 instanceof PtpIpClient.PtpException
                         && ((PtpIpClient.PtpException) e1).responseCode == -1;
                 long now = System.currentTimeMillis();
-                if (ioDead && !client.isConnected() && now - lastReconnectTryMs > 30000) {
+                if (ioDead && st.client == client && gen == infoGen && !client.isConnected()
+                        && now - lastReconnectTryMs > 30000) {
                     lastReconnectTryMs = now;
                     Diag.op("PTP", "按需识别中通道断裂，尝试重连一次后重试该项 handle=0x"
                             + Integer.toHexString(item.handle));
@@ -3612,15 +3871,16 @@ public class MainActivity extends Activity {
                     fail = e1;
                 }
             }
+            if (uiClosed || gen != infoGen || st.client != client) return lastReconnectTryMs;
             if (oi != null) {
-                InfoCache.put(infoStorageKey, oi, item.handle); // 文件夹结论也缓存：下次连接直接跳过
+                InfoCache.put(storageKey, oi, item.handle); // 文件夹结论也缓存：下次连接直接跳过
                 if (oi.format == 0x3001) {
                     st.photos.remove(item);
                     infoFolderFound++;
                 } else {
                     item.info = oi;
                     item.infoFromCache = false;
-                    item.downloaded = DownloadRecord.isVerified(client, infoStorageKey, item.handle, oi);
+                    item.downloaded = DownloadRecord.isVerified(client, storageKey, item.handle, oi);
                     infoFetchedOk++;
                 }
             } else {
@@ -3647,6 +3907,8 @@ public class MainActivity extends Activity {
                 + "（共 " + AppState.get().photos.size() + " 张）";
         if (filterMode != FILTER_ALL) s += "｜显示 " + displayRows.size() + " 条";
         selInfoTv.setText(s);
+        if (dlBtn != null) dlBtn.setText(n > 0 ? "下载原片（" + n + "）" : "下载原片");
+        if (galleryRefresh != null) galleryRefresh.setEnabled(!galleryFlow.busy());
         if (delBtn != null) {
             delBtn.setText(n > 0 ? "删除所选（" + n + "）" : "删除所选");
             if (getPackageName().endsWith(".rebuild")) delBtn.setVisibility(View.GONE);
@@ -3667,7 +3929,10 @@ public class MainActivity extends Activity {
     private void onDownloadClicked() {
         List<DownloadService.Job> jobs = new ArrayList<>();
         AppState state = AppState.get();
-        if (state.client == null) { Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show(); return; }
+        if (connectionFlow.busy() || galleryFlow.busy()) {
+            Toast.makeText(this, "等连接或照片列表读取完成后再下载", Toast.LENGTH_SHORT).show(); return;
+        }
+        if (!state.sessionReady()) { Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show(); return; }
         for (PhotoItem p : selectedFiles()) {
             jobs.add(new DownloadService.Job(state.client, p.handle, p.info, state.storageIdentity));
         }
@@ -3679,11 +3944,43 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            DownloadService.enqueue(this, jobs);
-            Toast.makeText(this, "已提交 " + jobs.size() + " 个文件，进度见下方", Toast.LENGTH_SHORT).show();
+            int added = DownloadService.enqueue(this, jobs);
+            Toast.makeText(this, added == 0 ? "所选文件已在下载队列中"
+                    : "已提交 " + added + " 个文件，进度见下方", Toast.LENGTH_SHORT).show();
         } catch (RuntimeException e) {
             dlFileTv.setText("下载未启动，请保持应用在前台后重试");
             Diag.op("DL", "下载服务未启动：" + e.getClass().getSimpleName() + " " + e.getMessage());
+        }
+    }
+
+    private void updateRetryTransfers() {
+        if (retryTransfers == null) return;
+        PtpIpClient current = AppState.get().client;
+        int count = 0;
+        for (DownloadService.Job job : failedTransferJobs) if (job.client == current) count++;
+        retryTransfers.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
+        retryTransfers.setText("重试未完成（" + count + "）");
+    }
+
+    private void retryFailedTransfers() {
+        PtpIpClient current = AppState.get().client;
+        if (current == null || connectionFlow.busy()) {
+            Toast.makeText(this, "先连接原相机，再刷新照片列表", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<DownloadService.Job> jobs = new ArrayList<>();
+        for (DownloadService.Job job : failedTransferJobs) if (job.client == current) jobs.add(job);
+        if (jobs.isEmpty()) return;
+        try {
+            int added = DownloadService.enqueue(this, jobs);
+            if (added > 0) {
+                failedTransferJobs.removeAll(jobs);
+                updateRetryTransfers();
+            }
+            Toast.makeText(this, added > 0 ? "重新提交 " + added + " 个文件" : "这些文件已在队列中", Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException e) {
+            dlFileTv.setText("重试未启动，请保持应用在前台再试");
+            Diag.op("DL", "重试启动失败：" + e.getMessage());
         }
     }
 
@@ -3708,7 +4005,7 @@ public class MainActivity extends Activity {
                 int h = (grid.getWidth() / 3) > 0 ? grid.getWidth() / 3 : dp(110);
                 cell.setLayoutParams(new AbsListView.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, h));
-                cell.setBackgroundColor(Ui.PANEL);
+                cell.setBackgroundColor(ui.PANEL);
                 thumbIv = new ImageView(MainActivity.this);
                 thumbIv.setId(1);
                 thumbIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -3751,7 +4048,7 @@ public class MainActivity extends Activity {
                 nameTv = new TextView(MainActivity.this);
                 nameTv.setId(5);
                 nameTv.setTextSize(9);
-                nameTv.setTextColor(Ui.TEXT);
+                nameTv.setTextColor(ui.TEXT);
                 nameTv.setSingleLine(true);
                 nameTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
@@ -3761,7 +4058,7 @@ public class MainActivity extends Activity {
                 selTv = new TextView(MainActivity.this);
                 selTv.setId(8);
                 selTv.setTextSize(9);
-                selTv.setTextColor(Ui.ACCENT);
+                selTv.setTextColor(ui.ACCENT);
                 selTv.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
                 LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3789,9 +4086,9 @@ public class MainActivity extends Activity {
             // 状态角标
             int dlCount = row.downloadedCount();
             int fileCount = row.files().size();
-            if (dlCount == fileCount) { chipTv.setText("已下载"); chipTv.setTextColor(Ui.OK); }
-            else if (dlCount == 0) { chipTv.setText("未下载"); chipTv.setTextColor(Ui.TEXT_DIM); }
-            else { chipTv.setText("部分已传"); chipTv.setTextColor(Ui.ACCENT); }
+            if (dlCount == fileCount) { chipTv.setText("已下载"); chipTv.setTextColor(ui.OK); }
+            else if (dlCount == 0) { chipTv.setText("未下载"); chipTv.setTextColor(ui.TEXT_DIM); }
+            else { chipTv.setText("部分已传"); chipTv.setTextColor(ui.ACCENT); }
             nameTv.setText(row.isPair() ? row.a.baseName() + " · JPG+NEF" : row.a.filename());
             // 格式徽标：单行一个；配对行双徽标（JPG 黄 + NEF 紫）
             setBadge(badgeIv, row.a.kind());
@@ -3810,17 +4107,17 @@ public class MainActivity extends Activity {
             thumbIv.setTag(thumbItem);
             if (thumbItem.infoFailed) {
                 chipTv.setText("信息读取失败");
-                chipTv.setTextColor(Ui.ERR);
+                chipTv.setTextColor(ui.ERR);
             } else if (thumbItem.infoPending) {
                 chipTv.setText("读取中");
-                chipTv.setTextColor(Ui.TEXT_DIM);
+                chipTv.setTextColor(ui.TEXT_DIM);
             }
             if (bmp != null) {
                 thumbIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 thumbIv.setImageBitmap(bmp);
             } else {
                 thumbIv.setScaleType(ImageView.ScaleType.CENTER);
-                thumbIv.setImageDrawable(icon(badgeResOf(thumbItem.kind()), Ui.TEXT_DIM));
+                thumbIv.setImageDrawable(icon(badgeResOf(thumbItem.kind()), ui.TEXT_DIM));
                 if (!thumbBlocked) {
                     final ImageView target = thumbIv;
                     AppState state = AppState.get();
@@ -3850,9 +4147,9 @@ public class MainActivity extends Activity {
         private void setBadge(ImageView iv, PhotoItem.Kind k) {
             int tint;
             switch (k) {
-                case NEF: tint = Ui.BADGE_NEF; break;
-                case MP4: tint = Ui.BADGE_MP4; break;
-                default: tint = Ui.BADGE_JPG; break;
+                case NEF: tint = ui.BADGE_NEF; break;
+                case MP4: tint = ui.BADGE_MP4; break;
+                default: tint = ui.BADGE_JPG; break;
             }
             iv.setImageDrawable(icon(badgeResOf(k), tint));
         }

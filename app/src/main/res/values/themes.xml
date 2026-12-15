@@ -1,12 +1,90 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- B 尼康黄黑风：纯黑底 + 尼康黄强调（与 Ui.java 常量保持一致） -->
+    <attr name="qmBg" format="color" />
+    <attr name="qmPanel" format="color" />
+    <attr name="qmPanelAlt" format="color" />
+    <attr name="qmStroke" format="color" />
+    <attr name="qmText" format="color" />
+    <attr name="qmMuted" format="color" />
+    <attr name="qmAccent" format="color" />
+    <attr name="qmInk" format="color" />
+    <attr name="qmSurfaceTop" format="color" />
+    <attr name="qmSurfaceBottom" format="color" />
+    <attr name="qmOverlay" format="color" />
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
-        <item name="android:statusBarColor">#000000</item>
-        <item name="android:navigationBarColor">#000000</item>
-        <item name="android:colorAccent">#FFDE00</item>
-        <item name="android:textColorPrimary">#FFFFFF</item>
-        <item name="android:textColorSecondary">#9E9E9E</item>
+        <item name="qmBg">#000000</item>
+        <item name="qmPanel">#0A0A0A</item>
+        <item name="qmPanelAlt">#161616</item>
+        <item name="qmStroke">#2A2A2A</item>
+        <item name="qmText">#FFFFFF</item>
+        <item name="qmMuted">#B1B1B1</item>
+        <item name="qmAccent">#FFDE00</item>
+        <item name="qmInk">#151100</item>
+        <item name="qmSurfaceTop">#0A0A0A</item>
+        <item name="qmSurfaceBottom">#0A0A0A</item>
+        <item name="qmOverlay">#B3000000</item>
+        <item name="android:windowBackground">?attr/qmBg</item>
+        <item name="android:statusBarColor">?attr/qmBg</item>
+        <item name="android:navigationBarColor">?attr/qmBg</item>
+        <item name="android:colorAccent">?attr/qmAccent</item>
+        <item name="android:textColorPrimary">?attr/qmText</item>
+        <item name="android:textColorSecondary">?attr/qmMuted</item>
+    </style>
+    <style name="AppThemeForest" parent="android:style/Theme.Material.NoActionBar">
+        <item name="qmBg">#0C1714</item>
+        <item name="qmPanel">#152922</item>
+        <item name="qmPanelAlt">#1D382E</item>
+        <item name="qmStroke">#3E6353</item>
+        <item name="qmText">#EDF8F1</item>
+        <item name="qmMuted">#B6CFC1</item>
+        <item name="qmAccent">#A5F0C2</item>
+        <item name="qmInk">#112C20</item>
+        <item name="qmSurfaceTop">#1B3027</item>
+        <item name="qmSurfaceBottom">#152922</item>
+        <item name="qmOverlay">#DB152821</item>
+        <item name="android:windowBackground">?attr/qmBg</item>
+        <item name="android:statusBarColor">?attr/qmBg</item>
+        <item name="android:navigationBarColor">?attr/qmBg</item>
+        <item name="android:colorAccent">?attr/qmAccent</item>
+        <item name="android:textColorPrimary">?attr/qmText</item>
+        <item name="android:textColorSecondary">?attr/qmMuted</item>
+    </style>
+    <style name="AppThemeMidnight" parent="android:style/Theme.Material.NoActionBar">
+        <item name="qmBg">#111522</item>
+        <item name="qmPanel">#202942</item>
+        <item name="qmPanelAlt">#2A3552</item>
+        <item name="qmStroke">#465573</item>
+        <item name="qmText">#F2F4FE</item>
+        <item name="qmMuted">#BEC9E7</item>
+        <item name="qmAccent">#B5C4FF</item>
+        <item name="qmInk">#202B50</item>
+        <item name="qmSurfaceTop">#26304D</item>
+        <item name="qmSurfaceBottom">#19223B</item>
+        <item name="qmOverlay">#DC19233E</item>
+        <item name="android:windowBackground">?attr/qmBg</item>
+        <item name="android:statusBarColor">?attr/qmBg</item>
+        <item name="android:navigationBarColor">?attr/qmBg</item>
+        <item name="android:colorAccent">?attr/qmAccent</item>
+        <item name="android:textColorPrimary">?attr/qmText</item>
+        <item name="android:textColorSecondary">?attr/qmMuted</item>
+    </style>
+    <style name="AppThemeGlass" parent="android:style/Theme.Material.NoActionBar">
+        <item name="qmBg">#061521</item>
+        <item name="qmPanel">#163344</item>
+        <item name="qmPanelAlt">#1D4653</item>
+        <item name="qmStroke">#527683</item>
+        <item name="qmText">#F1FBFF</item>
+        <item name="qmMuted">#C0DCE7</item>
+        <item name="qmAccent">#9EEADB</item>
+        <item name="qmInk">#0C2328</item>
+        <item name="qmSurfaceTop">#DA325563</item>
+        <item name="qmSurfaceBottom">#C91A3546</item>
+        <item name="qmOverlay">#D022414D</item>
+        <item name="android:windowBackground">?attr/qmBg</item>
+        <item name="android:statusBarColor">?attr/qmBg</item>
+        <item name="android:navigationBarColor">?attr/qmBg</item>
+        <item name="android:colorAccent">?attr/qmAccent</item>
+        <item name="android:textColorPrimary">?attr/qmText</item>
+        <item name="android:textColorSecondary">?attr/qmMuted</item>
     </style>
 </resources>

@@ -72,6 +72,8 @@ public class RemoteController {
 
     private final PtpIpClient client;
     private final CameraProfile profile;
+    private volatile CameraCapabilities capabilities;
+    void setCapabilities(CameraCapabilities capabilities) { this.capabilities = capabilities; }
     private volatile boolean experimental;
     private final Ui ui;
     private final ExecutorService exec =
@@ -81,6 +83,8 @@ public class RemoteController {
 
     private volatile boolean lvOn = false;
     private volatile boolean lvWanted;
+    private volatile boolean previewVisible = true;
+    public void setPreviewVisible(boolean visible) { previewVisible = visible; }
     private volatile boolean shuttingDown;
     private volatile long lvGeneration;
     private final java.util.concurrent.atomic.AtomicBoolean loadingQuick = new java.util.concurrent.atomic.AtomicBoolean();
@@ -237,6 +241,18 @@ public class RemoteController {
     /** 功能当前是否可用（未被 profile 锁定、未被失败降级） */
     public boolean featureAllowed(String f) {
         if (deadFeatures.contains(f)) return false;
+        CameraCapabilities c = capabilities;
+        if (c != null) {
+            switch (f) {
+                case F_PROPS_READ: return c.props;
+                case F_PROPS_WRITE: return c.writeProps && (c.nikon || experimental);
+                case F_LIVEVIEW: return c.watch;
+                case F_FOCUS: return c.focus;
+                case F_CAPTURE: return c.shutter;
+                case F_MOVIE: return c.movie;
+                default: break;
+            }
+        }
         if (profile != null && profile.remote == CameraProfile.RemoteLevel.FULL) return true;
         if (experimental) return true;
         // BASIC 默认只放行：状态面板（只读）+ 遥控快门
@@ -246,6 +262,7 @@ public class RemoteController {
     /** 是被 profile 锁定的「未验证」功能（区别于失败降级），UI 据此显示不同文案 */
     public boolean featureLockedByProfile(String f) {
         if (deadFeatures.contains(f)) return false;
+        if (capabilities != null) return !featureAllowed(f);
         if (profile != null && profile.remote == CameraProfile.RemoteLevel.FULL) return false;
         if (experimental) return false;
         return !(F_PROPS_READ.equals(f) || F_CAPTURE.equals(f));
@@ -678,14 +695,24 @@ public class RemoteController {
         boolean headerLogged = false;
         String reason = "实时监看已停止，可点取景重试";
         long lastFrame = System.nanoTime();
+        boolean pausedForImport = false;
         int notLvStreak = 0, busyStreak = 0, noJpegStreak = 0;
         while (lvOn && isWanted(generation) && client.isConnected()) {
+            if (!previewVisible) {
+                lastFrame = System.nanoTime();
+                sleepQuiet(150);
+                continue;
+            }
             if (System.nanoTime() - lastFrame > 8_000_000_000L) {
                 reason = "相机 8 秒未返回画面，请检查机身状态后重试";
                 break;
             }
             if (DownloadService.isRunning()) {
                 // The command socket is shared: do not flood it with preview pulls during import.
+                if (!pausedForImport) {
+                    pausedForImport = true;
+                    ui.onLiveView(true, "正在传输原片，监看暂缓…");
+                }
                 lastFrame = System.nanoTime();
                 sleepQuiet(100);
                 continue;
@@ -725,6 +752,7 @@ public class RemoteController {
                 break;
             }
             if (!isWanted(generation)) break;
+            if (pausedForImport) { pausedForImport = false; ui.onStatus("实时监看已恢复"); }
             lastFrame = System.nanoTime();
             long rt = System.currentTimeMillis() - t0;
             busyStreak = 0; noJpegStreak = 0; notLvStreak = 0;
@@ -1161,7 +1189,7 @@ public class RemoteController {
         captureBusy = true; // v0.5.1：轮询据此跳过本轮，不与拍摄命令抢通道
         exec.execute(() -> {
             try {
-                int rc = client.nikonCapture();
+                int rc = capabilities != null && !capabilities.nikon ? client.standardCapture() : client.nikonCapture();
                 if (rc == PtpIpClient.RC_OK) {
                     noteSuccess(F_CAPTURE);
                     ui.onStatus("已发出拍摄指令，等待相机写入存储卡…");

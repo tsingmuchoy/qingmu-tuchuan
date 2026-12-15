@@ -2,14 +2,36 @@ package com.qingmu.tuchuan;
 
 import android.graphics.Color;
 
-/**
- * UI 配色集中常量 —— 「B 尼康黄黑风」（用户 2026-10-13 拍板）：
- * 纯黑底 #000000、近黑卡片 #0A0A0A、尼康黄 #FFDE00 主色（标题强调/勾选/主按钮黄底黑字/进度条）、
- * 正文白、次级信息灰；粗壮无衬线观感靠系统 sans-serif 加粗（在各控件 setTypeface 加 BOLD）。
- * 全 App 禁止散写颜色字面量，换皮只改这一处 + res/values/themes.xml。
- */
+/** Activity-local presentation palette. Immutable classic constants remain for photo exports and badges. */
 public final class Ui {
     private Ui() {}
+
+    static final String[] THEME_IDS = {"classic", "forest", "midnight", "glass"};
+    static final String[] THEME_NAMES = {"经典黑黄", "松林绿", "夜幕蓝", "液态玻璃"};
+    static int themeIndex(String id) {
+        for (int i=0; i<THEME_IDS.length; i++) if (THEME_IDS[i].equals(id)) return i;
+        return 0;
+    }
+    static int themeResource(String id) {
+        return new int[]{R.style.AppTheme, R.style.AppThemeForest, R.style.AppThemeMidnight, R.style.AppThemeGlass}[themeIndex(id)];
+    }
+    static String chosen(android.content.Context context) {
+        return context.getSharedPreferences("guga_tuchuan", 0).getString("ui_theme", "classic");
+    }
+    static final class Palette {
+        final int BG, PANEL, PANEL_ALT, STROKE, TEXT, TEXT_DIM, ACCENT, ACCENT_TX;
+        final int OK = Ui.OK, ERR = Ui.ERR, BADGE_JPG = Ui.BADGE_JPG, BADGE_NEF = Ui.BADGE_NEF, BADGE_MP4 = Ui.BADGE_MP4;
+        Palette(android.content.Context c) {
+            int[] attrs = {R.attr.qmBg,R.attr.qmPanel,R.attr.qmPanelAlt,R.attr.qmStroke,
+                    R.attr.qmText,R.attr.qmMuted,R.attr.qmAccent,R.attr.qmInk};
+            android.content.res.TypedArray a=c.obtainStyledAttributes(attrs);
+            try {
+                BG=a.getColor(0,Ui.BG); PANEL=a.getColor(1,Ui.PANEL); PANEL_ALT=a.getColor(2,Ui.PANEL_ALT);
+                STROKE=a.getColor(3,Ui.STROKE); TEXT=a.getColor(4,Ui.TEXT); TEXT_DIM=a.getColor(5,Ui.TEXT_DIM);
+                ACCENT=a.getColor(6,Ui.ACCENT); ACCENT_TX=a.getColor(7,Ui.ACCENT_TX);
+            } finally { a.recycle(); }
+        }
+    }
 
     public static final int BG        = Color.rgb(0x00, 0x00, 0x00); // 纯黑底
     public static final int PANEL     = Color.rgb(0x0A, 0x0A, 0x0A); // 近黑卡片

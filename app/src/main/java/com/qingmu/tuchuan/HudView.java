@@ -35,8 +35,11 @@ public class HudView extends View {
     private int afState = AF_FOCUSING;
     private long afAtMs = 0;
 
+    private final int focusColor;
+
     public HudView(Context c) {
         super(c);
+        focusColor = new Ui.Palette(c).ACCENT;
         gridPaint.setColor(0x59FFFFFF);
         gridPaint.setStrokeWidth(dp(1));
         afPaint.setStyle(Paint.Style.STROKE);
@@ -143,7 +146,7 @@ public class HudView extends View {
             float cx = r.left + afNx * r.width();
             float cy = r.top + afNy * r.height();
             float half = r.width() * 0.08f;
-            afPaint.setColor(afState == AF_OK ? Ui.OK : afState == AF_FAIL ? Ui.ERR : Ui.ACCENT);
+            afPaint.setColor(afState == AF_OK ? Ui.OK : afState == AF_FAIL ? Ui.ERR : focusColor);
             canvas.drawRect(cx - half, cy - half * 0.75f, cx + half, cy + half * 0.75f, afPaint);
         }
     }

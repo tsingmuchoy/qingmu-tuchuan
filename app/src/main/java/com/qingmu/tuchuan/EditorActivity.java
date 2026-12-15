@@ -78,8 +78,15 @@ public class EditorActivity extends Activity {
     private TextView compareHintTv;
     private boolean comparing = false;
 
+    private Ui.Palette ui;
+    private boolean glassTheme;
+
     @Override protected void onCreate(Bundle savedInstanceState) {
+        String selectedTheme = Ui.chosen(this);
+        setTheme(Ui.themeResource(selectedTheme));
         super.onCreate(savedInstanceState);
+        ui = new Ui.Palette(this);
+        glassTheme = "glass".equals(selectedTheme);
         srcUri = getIntent().getData();
         String n = getIntent().getStringExtra("name");
         if (n != null && !n.isEmpty()) srcName = n;
@@ -144,13 +151,13 @@ public class EditorActivity extends Activity {
         b.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         if (primary) {
             b.setBackground(getDrawable(R.drawable.bg_btn_primary));
-            b.setTextColor(Ui.ACCENT_TX);
+            b.setTextColor(ui.ACCENT_TX);
         } else {
             b.setBackground(getDrawable(R.drawable.bg_btn_ghost));
-            b.setTextColor(Ui.TEXT);
+            b.setTextColor(ui.TEXT);
         }
         if (iconRes != 0) {
-            Drawable d = icon(iconRes, primary ? Ui.ACCENT_TX : Ui.TEXT);
+            Drawable d = icon(iconRes, primary ? ui.ACCENT_TX : ui.TEXT);
             int s = dp(19);
             d.setBounds(0, 0, s, s);
             b.setCompoundDrawables(d, null, null, null);
@@ -162,7 +169,8 @@ public class EditorActivity extends Activity {
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.BG);
+        root.setBackgroundColor(ui.BG);
+        if (glassTheme) GlassVisuals.backdrop(root);
         root.setPadding(dp(14), dp(12), dp(14), dp(10));
 
         // 顶栏：返回 + 标题
@@ -171,7 +179,7 @@ public class EditorActivity extends Activity {
         Button backBtn = btn("返回", R.drawable.ic_back, false);
         backBtn.setOnClickListener(v -> finish());
         topRow.addView(backBtn);
-        TextView title = txt("出片 · " + srcName, 16, Ui.TEXT, true);
+        TextView title = txt("出片 · " + srcName, 16, ui.TEXT, true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
@@ -181,7 +189,7 @@ public class EditorActivity extends Activity {
 
         // 大图预览
         FrameLayout stage = new FrameLayout(this);
-        stage.setBackgroundColor(Ui.PANEL);
+        stage.setBackgroundColor(ui.PANEL);
         LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
         stlp.setMargins(0, dp(10), 0, 0);
@@ -209,19 +217,19 @@ public class EditorActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         exportBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         exportBar.setIndeterminate(true);
-        exportBar.setProgressTintList(ColorStateList.valueOf(Ui.ACCENT));
+        exportBar.setProgressTintList(ColorStateList.valueOf(ui.ACCENT));
         exportBar.setVisibility(View.GONE);
         FrameLayout.LayoutParams eblp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         stage.addView(exportBar, eblp);
         root.addView(stage, stlp);
 
-        statusTv = txt("正在读取照片…", 12, Ui.TEXT_DIM, false);
+        statusTv = txt("正在读取照片…", 12, ui.TEXT_DIM, false);
         LinearLayout.LayoutParams svlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         svlp.setMargins(0, dp(8), 0, 0);
         root.addView(statusTv, svlp);
-        exportTv = txt("", 12, Ui.ACCENT, false);
+        exportTv = txt("", 12, ui.ACCENT, false);
         root.addView(exportTv);
 
         // 工具页签
@@ -230,9 +238,9 @@ public class EditorActivity extends Activity {
         int[] tabIcons = {R.drawable.ic_badge_image, R.drawable.ic_filter, R.drawable.ic_share};
         for (int i = 0; i < 3; i++) {
             final int idx = i;
-            TextView t = txt(tabNames[i], 14, Ui.TEXT_DIM, true);
+            TextView t = txt(tabNames[i], 14, ui.TEXT_DIM, true);
             t.setGravity(Gravity.CENTER);
-            Drawable d = icon(tabIcons[i], Ui.TEXT_DIM);
+            Drawable d = icon(tabIcons[i], ui.TEXT_DIM);
             int s = dp(20);
             d.setBounds(0, 0, s, s);
             t.setCompoundDrawables(null, d, null, null);
@@ -268,15 +276,15 @@ public class EditorActivity extends Activity {
     private void showTool(int idx) {
         for (int i = 0; i < 3; i++) {
             toolPanels[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            toolTabs[i].setTextColor(i == idx ? Ui.ACCENT : Ui.TEXT_DIM);
+            toolTabs[i].setTextColor(i == idx ? ui.ACCENT : ui.TEXT_DIM);
             Drawable d = toolTabs[i].getCompoundDrawables()[1];
-            if (d != null) d.setTint(i == idx ? Ui.ACCENT : Ui.TEXT_DIM);
+            if (d != null) d.setTint(i == idx ? ui.ACCENT : ui.TEXT_DIM);
         }
     }
 
     /** 横向滚动的胶囊选项条（边框模板/滤镜共用样式） */
     private TextView chip(String label) {
-        TextView t = txt(label, 13, Ui.TEXT, true);
+        TextView t = txt(label, 13, ui.TEXT, true);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(13), dp(8), dp(13), dp(8));
         return t;
@@ -284,7 +292,7 @@ public class EditorActivity extends Activity {
 
     private void styleChip(TextView t, boolean on) {
         t.setBackground(getDrawable(on ? R.drawable.bg_btn_primary : R.drawable.bg_btn_ghost));
-        t.setTextColor(on ? Ui.ACCENT_TX : Ui.TEXT);
+        t.setTextColor(on ? ui.ACCENT_TX : ui.TEXT);
     }
 
     private LinearLayout panelCol() {
@@ -316,7 +324,7 @@ public class EditorActivity extends Activity {
         }
         scroll.addView(row);
         col.addView(scroll);
-        col.addView(txt("参数来自照片 EXIF（机型/镜头/光圈/快门/ISO/焦距），读不到的项自动省略、不编造。导出按原图全尺寸绘制。", 12, Ui.TEXT_DIM, false),
+        col.addView(txt("参数来自照片 EXIF（机型/镜头/光圈/快门/ISO/焦距），读不到的项自动省略、不编造。导出按原图全尺寸绘制。", 12, ui.TEXT_DIM, false),
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         refreshFrameChips();
         return col;
@@ -334,9 +342,9 @@ public class EditorActivity extends Activity {
         cell.setPadding(dp(4), dp(4), dp(4), dp(4));
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        iv.setBackgroundColor(Ui.PANEL_ALT);
+        iv.setBackgroundColor(ui.PANEL_ALT);
         cell.addView(iv, new LinearLayout.LayoutParams(dp(56), dp(46)));
-        TextView name = txt(label, 11, Ui.TEXT, true);
+        TextView name = txt(label, 11, ui.TEXT, true);
         name.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -375,7 +383,7 @@ public class EditorActivity extends Activity {
                 if (c > 0) vn.append('\n');
                 vn.append(gn.charAt(c));
             }
-            TextView gh = txt(vn.toString(), 10, Ui.TEXT_DIM, true);
+            TextView gh = txt(vn.toString(), 10, ui.TEXT_DIM, true);
             gh.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams ghlp = new LinearLayout.LayoutParams(dp(16),
                     ViewGroup.LayoutParams.MATCH_PARENT);
@@ -387,22 +395,22 @@ public class EditorActivity extends Activity {
         col.addView(scroll);
         LinearLayout srow = new LinearLayout(this);
         srow.setGravity(Gravity.CENTER_VERTICAL);
-        srow.addView(txt("强度", 13, Ui.TEXT_DIM, false));
+        srow.addView(txt("强度", 13, ui.TEXT_DIM, false));
         strengthBar = new SeekBar(this);
         strengthBar.setMax(100);
         strengthBar.setProgress(100);
-        strengthBar.setProgressTintList(ColorStateList.valueOf(Ui.ACCENT));
-        strengthBar.setThumbTintList(ColorStateList.valueOf(Ui.ACCENT));
+        strengthBar.setProgressTintList(ColorStateList.valueOf(ui.ACCENT));
+        strengthBar.setThumbTintList(ColorStateList.valueOf(ui.ACCENT));
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         sblp.setMargins(dp(10), 0, dp(10), 0);
         srow.addView(strengthBar, sblp);
-        strengthValTv = txt("100", 13, Ui.TEXT, true);
+        strengthValTv = txt("100", 13, ui.TEXT, true);
         srow.addView(strengthValTv);
         LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         srlp.setMargins(0, dp(6), 0, 0);
         col.addView(srow, srlp);
-        compareHintTv = txt("长按预览图看原图对比，松手恢复；小样为当前照片的实时渲染", 11, Ui.TEXT_DIM, false);
+        compareHintTv = txt("长按预览图看原图对比，松手恢复；小样为当前照片的实时渲染", 11, ui.TEXT_DIM, false);
         col.addView(compareHintTv);
         strengthBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
@@ -479,7 +487,7 @@ public class EditorActivity extends Activity {
             cell.setBackground(getDrawable(on
                     ? R.drawable.bg_thumb_selected : R.drawable.bg_chip));
             TextView nm = i < filterChips.size() ? filterChips.get(i) : null;
-            if (nm != null) nm.setTextColor(on ? Ui.ACCENT : Ui.TEXT);
+            if (nm != null) nm.setTextColor(on ? ui.ACCENT : ui.TEXT);
         }
     }
 
@@ -494,7 +502,7 @@ public class EditorActivity extends Activity {
         // v0.4.3：导出画质三档（自绘胶囊，样式与边框/滤镜选项一致），选择即持久化
         LinearLayout qrow = new LinearLayout(this);
         qrow.setGravity(Gravity.CENTER_VERTICAL);
-        qrow.addView(txt("导出画质", 13, Ui.TEXT_DIM, false));
+        qrow.addView(txt("导出画质", 13, ui.TEXT_DIM, false));
         for (int i = 0; i < QUALITY_VALUES.length; i++) {
             final int q = QUALITY_VALUES[i];
             TextView c = chip(QUALITY_LABELS[i]);
@@ -514,7 +522,7 @@ public class EditorActivity extends Activity {
         col.addView(qrow);
         refreshQualityChips();
         saveInfoTv = txt("成品保存到相册 QingmuTuchuan/Edited，文件名 " + ImageEditor.editedName(srcName)
-                + "；原图不覆盖。导出为原图全尺寸重算，24MP 约需十几秒；成品会带回原图 EXIF 参数。", 12, Ui.TEXT_DIM, false);
+                + "；原图不覆盖。导出为原图全尺寸重算，24MP 约需十几秒；成品会带回原图 EXIF 参数。", 12, ui.TEXT_DIM, false);
         LinearLayout.LayoutParams silp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         silp.setMargins(0, dp(8), 0, 0);
