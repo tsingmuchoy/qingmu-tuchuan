@@ -286,13 +286,16 @@ public class MainActivity extends Activity {
             applyAutoSettings();
         }
         restoreConnectedHeader();
-        if (!AppState.get().photos.isEmpty()) { rebuildDisplay(); updateSelInfo(); }
+        Object retained = getLastNonConfigurationInstance();
+        if (retained instanceof ThemeHandoff) restoreThemeHandoff((ThemeHandoff) retained);
+        else if (!AppState.get().photos.isEmpty()) { rebuildDisplay(); updateSelInfo(); }
         pollHandler.postDelayed(pollTick, 2000); // v0.5.1 速览轮询兜底（Runnable 内自带页面/连接/忙碌门控）
         Diag.setListener(() -> runOnUiThread(this::refreshDiag));
         CrashLog.dumpPending(this); // v0.6.1：回放上次崩溃堆栈（STA 点按钮退出定性靠它）
         Diag.log("清木图传 v" + Updater.currentVersion(this) + " 启动");
         // v0.5 在线更新：启动自动检查一次（延迟避开首帧；静默口径——失败只记 [UPDATE] 诊断不打扰）
-        new Handler(Looper.getMainLooper()).postDelayed(() -> checkUpdate(false), 1500);
+        if (!(retained instanceof ThemeHandoff))
+            new Handler(Looper.getMainLooper()).postDelayed(() -> { if (!uiClosed) checkUpdate(false); }, 1500);
         DownloadService.listener = new DownloadService.Listener() {
             @Override public void onCameraReconnected(DownloadService.Job job) {
                 runOnUiThread(() -> {
@@ -577,43 +580,85 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    /** UI-only state kept in memory while Android recreates this Activity; no camera socket is closed. */
+    private static final class ThemeHandoff {
+        int page, row, filter, scroll, progress;
+        String date, ssid, password, host, port, downloadLabel;
+        boolean lan, adapter, grid, histogram, autoExpanded;
+        final List<DownloadService.Job> failed = new ArrayList<>();
+        final List<String> details = new ArrayList<>();
+    }
+
+    private ThemeHandoff themeHandoff;
+    private ScrollView connectionScroll;
+    private boolean changingTheme;
+
+    private ThemeHandoff captureThemeHandoff() {
+        ThemeHandoff out = new ThemeHandoff();
+        out.page = currentPage;
+        out.row = grid == null ? 0 : grid.getFirstVisiblePosition();
+        out.scroll = connectionScroll == null ? 0 : connectionScroll.getScrollY();
+        out.filter = filterMode; out.date = filterDate;
+        out.lan = staMode; out.adapter = wuCheck.isChecked();
+        out.grid = gridOn; out.histogram = histOn; out.autoExpanded = autoExpanded;
+        out.ssid = ssidEt.getText().toString(); out.password = passEt.getText().toString();
+        out.host = hostEt.getText().toString(); out.port = portEt.getText().toString();
+        out.progress = dlBar == null ? 0 : dlBar.getProgress();
+        out.downloadLabel = dlFileTv == null ? null : dlFileTv.getText().toString();
+        out.failed.addAll(failedTransferJobs);
+        out.details.addAll(dlFailDetails);
+        return out;
+    }
+
+    @Override public Object onRetainNonConfigurationInstance() {
+        return themeHandoff;
+    }
+
+    private void restoreThemeHandoff(ThemeHandoff old) {
+        setMode(old.lan);
+        wuCheck.setChecked(old.adapter);
+        ssidEt.setText(old.ssid); passEt.setText(old.password);
+        hostEt.setText(old.host); portEt.setText(old.port);
+        filterMode = old.filter; filterDate = old.date;
+        gridOn = old.grid; histOn = old.histogram; autoExpanded = old.autoExpanded;
+        hud.setGridOn(gridOn); hud.setHistOn(histOn);
+        setRailOn(railGridBtn, gridOn); setRailOn(railHistBtn, histOn);
+        if (remote != null) remote.setHistogramEnabled(histOn);
+        failedTransferJobs.addAll(old.failed);
+        dlFailDetails.addAll(old.details);
+        if (old.downloadLabel != null) dlFileTv.setText(old.downloadLabel);
+        dlBar.setProgress(old.progress);
+        refreshFilterChips();
+        rebuildDisplay(); updateSelInfo(); updateAutoUi(); updateRetryTransfers();
+        showPage(old.page);
+        if (old.row > 0 && old.row < displayRows.size()) grid.setSelection(old.row);
+        if (old.scroll > 0 && connectionScroll != null)
+            connectionScroll.post(() -> connectionScroll.scrollTo(0, old.scroll));
+    }
+
     private void showThemeChooser() {
         final String old = Ui.chosen(this);
         new android.app.AlertDialog.Builder(this).setTitle("界面主题")
                 .setSingleChoiceItems(Ui.THEME_NAMES, Ui.themeIndex(old), (dialog, which) -> {
                     dialog.dismiss();
-                    String next = Ui.THEME_IDS[which];
-                    if (next.equals(old)) return;
-                    if (connectionFlow.busy() || galleryFlow.busy() || updateDownloading) {
-                        Toast.makeText(this, "等当前操作完成后再切换主题", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    prefs.edit().putString("ui_theme", next).apply();
-                    int page = currentPage;
-                    boolean previousMode = staMode, wu = wuCheck.isChecked();
-                    String ssid = ssidEt.getText().toString(), password = passEt.getText().toString();
-                    String host = hostEt.getText().toString(), port = portEt.getText().toString();
-                    int row = grid == null ? 0 : grid.getFirstVisiblePosition();
-                    setTheme(Ui.themeResource(next));
-                    ui = new Ui.Palette(this);
-                    glassTheme = "glass".equals(next);
-                    getWindow().setStatusBarColor(ui.BG);
-                    getWindow().setNavigationBarColor(ui.BG);
-                    buildUi();
-                    setMode(previousMode);
-                    wuCheck.setChecked(wu);
-                    ssidEt.setText(ssid);
-                    passEt.setText(password);
-                    hostEt.setText(host);
-                    portEt.setText(port);
-                    restoreConnectedHeader();
-                    rebuildDisplay();
-                    updateSelInfo();
-                    updateRetryTransfers();
-                    showPage(page);
-                    if (grid != null && row > 0 && row < displayRows.size()) grid.setSelection(row);
+                    applyThemeChoice(Ui.THEME_IDS[which]);
                 })
                 .setNegativeButton("取消", null).show();
+    }
+
+    private void applyThemeChoice(String next) {
+        if (changingTheme || next.equals(Ui.chosen(this))) return;
+        if (connectionFlow.busy() || galleryFlow.busy() || updateDownloading || pendingApk != null
+                || (remote != null && remote.isRecording())) {
+            Toast.makeText(this, "等当前操作完成后再切换主题", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        themeHandoff = captureThemeHandoff();
+        changingTheme = true;
+        prefs.edit().putString("ui_theme", next).apply();
+        // Each Activity starts with its own themed context. Reusing already inflated views
+        // and drawable caches after setTheme() is not an immediate theme switch on all builds.
+        recreate();
     }
 
     private void restoreConnectedHeader() {
@@ -697,6 +742,7 @@ public class MainActivity extends Activity {
     private View buildConnectPage() {
         FrameLayout pageRoot = new FrameLayout(this);
         ScrollView scroll = new ScrollView(this);
+        connectionScroll = scroll;
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), 0, dp(14), dp(10)); // v0.5：根布局不再统一留边，各页自补
@@ -3450,28 +3496,7 @@ public class MainActivity extends Activity {
             pending = client;
             st.client = client;
             st.network = network;
-            client.setConnectionListener(reason -> {
-                if (st.client != client || !connectionFlow.current(stamp) || uiClosed) return;
-                // v0.6.2：断线回调在 PTP 线程上执行——全程兜底；连接层出问题只许回连接页 + 中文提示，
-                // 禁止任何 finish 式退出（v0.6.1 起全仓无连接触发的 finish，此回调是唯一断线入口，一并加固）
-                try {
-                    runOnUiThread(() -> {
-                        if (st.client != client || client.isConnected() || uiClosed
-                                || !connectionFlow.current(stamp)) return;
-                        setCapsule(false, "连接已断开");
-                        setStatus("连接已断开；传输中的文件会尝试重连", ui.ERR);
-                        if (currentPage == 2) {
-                            lvImage.setImageDrawable(null);
-                            lvHintTv.setText("相机已断开，从左上角返回重新连接");
-                            lvHintTv.setVisibility(View.VISIBLE);
-                        }
-                        refreshRemoteEnabled();
-                        updateConnectionControls();
-                    });
-                } catch (Throwable t) {
-                    Diag.op("GUARD", "断线回调处理异常已拦截（App 未退出）：" + t);
-                }
-            });
+            observeCamera(client);
             setStatus("PTP/IP 握手中…", ui.TEXT_DIM);
             client.connect(network, host, port);
             client.openSession();
@@ -3562,8 +3587,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void observeCamera(PtpIpClient camera) {
+        camera.setConnectionListener(reason -> runOnUiThread(() -> {
+            if (AppState.get().client != camera || camera.isConnected() || uiClosed) return;
+            setCapsule(false, "连接已断开");
+            setStatus("连接已断开；传输中的文件会尝试重连", ui.ERR);
+            if (currentPage == 2) {
+                lvImage.setImageDrawable(null);
+                lvHintTv.setText("相机已断开，从左上角返回重新连接");
+                lvHintTv.setVisibility(View.VISIBLE);
+            }
+            refreshRemoteEnabled();
+            updateConnectionControls();
+        }));
+    }
+
     private void installRemote(AppState st, PtpIpClient client) {
         if (client == null || st.deviceInfo == null) return;
+        observeCamera(client);
         RemoteController controller = new RemoteController(client, st.profile, prefs.getBoolean("remote_exp", false), remoteUi);
         controller.setCapabilities(st.capabilities);
         controller.setAutoSinglePoint(prefs.getBoolean("af_auto_single", true));
