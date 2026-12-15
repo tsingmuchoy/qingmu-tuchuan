@@ -12,7 +12,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -24,42 +28,49 @@ import java.util.concurrent.Executors;
  */
 public class ThumbCache {
 
-    public interface Callback { void onThumb(int handle, Bitmap bmp); }
+    public interface Callback { void onThumb(PhotoItem item, Bitmap bmp); }
 
-    private final LruCache<Integer, Bitmap> mem;
+    private final LruCache<PhotoItem, Bitmap> mem;
     private final File diskDir;
     private final ExecutorService pool = Executors.newFixedThreadPool(3);
-    private final Set<Integer> inFlight = new HashSet<>();
-    private final Set<Integer> failedOnce = new HashSet<>();
+    private final Map<PhotoItem, Callback> inFlight = new HashMap<>();
+    private final Set<PhotoItem> failedOnce = new HashSet<>();
     public volatile boolean diskEnabled = true;
 
     public ThumbCache(Context ctx) {
-        mem = new LruCache<Integer, Bitmap>(24 * 1024 * 1024) {
-            @Override protected int sizeOf(Integer key, Bitmap value) { return value.getByteCount(); }
+        mem = new LruCache<PhotoItem, Bitmap>(24 * 1024 * 1024) {
+            @Override protected int sizeOf(PhotoItem key, Bitmap value) { return value.getByteCount(); }
         };
-        diskDir = new File(ctx.getCacheDir(), "thumbs");
+        diskDir = new File(ctx.getCacheDir(), "thumbs-v2");
         //noinspection ResultOfMethodCallIgnored
         diskDir.mkdirs();
     }
 
-    public Bitmap getMem(int handle) { return mem.get(handle); }
+    public Bitmap getMem(PhotoItem item) { return mem.get(item); }
 
-    public void load(final PtpIpClient client, final int handle,
+    public void load(final PtpIpClient client, final PhotoItem item, final String storageIdentity,
                      final CameraProfile profile, final Callback cb) {
-        Bitmap hit = mem.get(handle);
-        if (hit != null) { cb.onThumb(handle, hit); return; }
+        if (client == null) return;
+        final int handle = item.handle;
+        final String key = diskKey(storageIdentity, item);
+        final File f = key == null ? null : new File(diskDir, key + ".jpg");
         synchronized (inFlight) {
-            if (inFlight.contains(handle)) return;
+            Bitmap hit = mem.get(item);
+            if (hit != null) { cb.onThumb(item, hit); return; }
+            if (inFlight.containsKey(item)) {
+                // A recycled grid cell may have rebound since the request started.
+                inFlight.put(item, cb);
+                return;
+            }
             if (profile != null && profile.thumbFallback == CameraProfile.ThumbFallback.PLACEHOLDER_ONCE
-                    && failedOnce.contains(handle)) return;
-            inFlight.add(handle);
+                    && failedOnce.contains(item)) return;
+            inFlight.put(item, cb);
         }
         pool.execute(() -> {
             Bitmap bmp = null;
             try {
-                if (diskEnabled) {
-                    File f = new File(diskDir, handle + ".jpg");
-                    if (f.exists() && f.length() > 0) {
+                if (diskEnabled && f != null) {
+                    if (f.isFile() && f.length() > 0) {
                         // v0.5：先读字节再解码——EXIF Orientation 在字节里，decodeFile 拿不到就转不正竖拍图；
                         // 磁盘文件本身一个字节都不改，方向只作用于解码出的显示位图
                         byte[] cached = readAll(f);
@@ -70,33 +81,69 @@ public class ThumbCache {
                     byte[] data = client.getThumb(handle);
                     if (data != null && data.length > 0) {
                         bmp = orientByExif(BitmapFactory.decodeByteArray(data, 0, data.length), data);
-                        if (bmp != null && diskEnabled) {
-                            try {
-                                File f = new File(diskDir, handle + ".jpg");
-                                FileOutputStream fos = new FileOutputStream(f);
-                                fos.write(data); fos.close(); // 存原始字节（未旋转），方向每次解码时现算
-                            } catch (Exception ignore) {}
-                        }
+                        if (bmp != null && diskEnabled && f != null) writeDisk(f, data);
+
                     }
                 }
                 if (bmp == null) {
-                    synchronized (inFlight) { failedOnce.add(handle); }
+                    synchronized (inFlight) { rememberFailure(item); }
                     Diag.op("THUMB", "缩略图取失败 handle=0x" + Integer.toHexString(handle) + "（占位降级）");
                 } else {
-                    mem.put(handle, bmp);
+                    mem.put(item, bmp);
                 }
             } catch (Exception e) {
-                synchronized (inFlight) { failedOnce.add(handle); }
+                synchronized (inFlight) { rememberFailure(item); }
                 Diag.op("THUMB", "缩略图异常 handle=0x" + Integer.toHexString(handle) + "：" + e.getMessage());
             } finally {
-                synchronized (inFlight) { inFlight.remove(handle); }
+                Callback latest;
+                synchronized (inFlight) { latest = inFlight.remove(item); }
+                if (bmp != null && latest != null) latest.onThumb(item, bmp);
             }
-            if (bmp != null) cb.onThumb(handle, bmp);
         });
     }
 
-    /** 手动重试：清掉失败标记（占位图点击重试走这里） */
-    public void clearFailure(int handle) { synchronized (inFlight) { failedOnce.remove(handle); } }
+    // Called under the request lock. Do not retain an unlimited history of failed list rows.
+    private void rememberFailure(PhotoItem item) {
+        if (failedOnce.size() >= 1024) failedOnce.clear();
+        failedOnce.add(item);
+    }
+
+    /** Never use a naked PTP handle as a persistent cache key. Unknown or unverified rows stay memory-only. */
+    static String diskKey(String storageIdentity, PhotoItem item) {
+        if (storageIdentity == null || storageIdentity.isEmpty() || !GallerySelection.actionable(item)
+                || item.infoFromCache) return null;
+        PtpIpClient.ObjectInfo info = item.info;
+        if (info.captureDate == null || info.captureDate.length() < 8 || info.size <= 0) return null;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            for (String part : new String[] {storageIdentity, Integer.toString(item.handle),
+                    Integer.toString(info.storageId), Integer.toString(info.parent), info.filename,
+                    Long.toString(info.size), info.captureDate, info.modDate}) {
+                if (part != null) digest.update(part.getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+            }
+            StringBuilder key = new StringBuilder(64);
+            for (byte b : digest.digest()) {
+                key.append(Character.forDigit((b >>> 4) & 15, 16));
+                key.append(Character.forDigit(b & 15, 16));
+            }
+            return key.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void writeDisk(File destination, byte[] data) {
+        File tmp = null;
+        try {
+            tmp = File.createTempFile("thumb-", ".tmp", destination.getParentFile());
+            try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(data); }
+            tmp.renameTo(destination);
+        } catch (Exception ignore) {
+        } finally {
+            if (tmp != null) tmp.delete();
+        }
+    }
 
     private static byte[] readAll(File f) {
         try {

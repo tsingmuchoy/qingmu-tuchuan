@@ -6,7 +6,6 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -48,15 +47,21 @@ public class DownloadService extends Service {
     public static class Job {
         public final int handle; public final String filename; public final long size;
         /** v0.6.3：size 来自 ObjectInfo 跨会话缓存（未向相机核实）——长度校验与缓存大小冲突时走淘汰+重取 */
-        public final boolean sizeFromCache;
-        public Job(int handle, String filename, long size) { this(handle, filename, size, false); }
-        public Job(int handle, String filename, long size, boolean sizeFromCache) {
-            this.handle = handle; this.filename = filename; this.size = size;
-            this.sizeFromCache = sizeFromCache;
+        final PtpIpClient client;
+        final PtpIpClient.ObjectInfo expected;
+        final String storageIdentity;
+        public Job(PtpIpClient client, int handle, PtpIpClient.ObjectInfo expected, String storageIdentity) {
+            this.client = client;
+            this.handle = handle;
+            this.expected = expected;
+            this.filename = expected.filename;
+            this.size = expected.size;
+            this.storageIdentity = storageIdentity;
         }
     }
 
     public interface Listener {
+        void onCameraReconnected(Job job);
         void onJobStart(int index, int total, Job job);
         void onProgress(Job job, long fileDone);
         /** ok=false 为下载失败（error 带该文件具体原因）；ok=true 且 error 非空表示文件已下载、
@@ -81,13 +86,29 @@ public class DownloadService extends Service {
     public static volatile Listener listener;
     private static final String CHANNEL = "guga_dl";
     private static final int NOTIF_ID = 42;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private int latestStartId;
 
     public static void enqueue(Context ctx, List<Job> jobs) {
-        synchronized (QUEUE) { QUEUE.addAll(jobs); }
-        synchronized (PENDING) { for (Job j : jobs) PENDING.add(j.filename); }
-        Intent i = new Intent(ctx, DownloadService.class);
-        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
-        Diag.op("DL", "入队 " + jobs.size() + " 个文件，队列共 " + QUEUE.size());
+        List<Job> added = new ArrayList<>();
+        synchronized (QUEUE) {
+            synchronized (PENDING) {
+                for (Job job : jobs) {
+                    if (PENDING.add(job.filename)) added.add(job);
+                }
+            }
+            if (added.isEmpty()) return;
+            QUEUE.addAll(added);
+            try {
+                Intent i = new Intent(ctx, DownloadService.class);
+                ctx.startForegroundService(i);
+            } catch (RuntimeException e) {
+                QUEUE.removeAll(added);
+                synchronized (PENDING) { for (Job job : added) PENDING.remove(job.filename); }
+                throw e;
+            }
+        }
+        Diag.op("DL", "入队 " + added.size() + " 个文件");
     }
 
     /** 该文件名是否已在下载队列/正在下载（v0.3 自动回传去重用） */
@@ -109,14 +130,23 @@ public class DownloadService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (RUNNING.compareAndSet(false, true)) {
-            Thread t = new Thread(this::workLoop, "guga-dl");
-            // v0.6.2：下载线程未捕获异常只记 [GUARD]，不许直达系统默认处理器杀进程
-            t.setUncaughtExceptionHandler((th, ex) ->
-                    Diag.op("GUARD", "下载线程未捕获异常（已拦截，App 未退出）：" + ex));
+        latestStartId = startId;
+        startWorkerOrFinish();
+        return START_NOT_STICKY;
+    }
+
+    private void startWorkerOrFinish() {
+        synchronized (QUEUE) {
+            if (RUNNING.get()) return;
+            if (QUEUE.isEmpty()) {
+                if (stopSelfResult(latestStartId)) stopForeground(true);
+                return;
+            }
+            RUNNING.set(true);
+            Thread t = new Thread(this::workLoop, "qingmu-transfer");
+            t.setUncaughtExceptionHandler((th, ex) -> Diag.op("DL", "下载线程异常：" + ex));
             t.start();
         }
-        return START_STICKY;
     }
 
     private Notification buildNotif(String title, String text, int percent) {
@@ -159,8 +189,7 @@ public class DownloadService extends Service {
                     Diag.op("DL", "连续多个文件被相机以协议错误拒绝，疑似会话已坏：强制断开并重建会话后继续队列（第 "
                             + forcedRebuilds + "/2 次）");
                     try {
-                        PtpIpClient c = AppState.get().client;
-                        if (c != null) c.disconnect();
+                        if (job.client != null && AppState.get().client == job.client) job.client.disconnect();
                     } catch (Exception ignore) {}
                 }
                 if (wl != null) wl.acquire(10 * 60 * 1000L);
@@ -201,74 +230,54 @@ public class DownloadService extends Service {
                 synchronized (PENDING) { PENDING.remove(job.filename); }
             }
         } finally {
-            RUNNING.set(false);
             Listener l = listener;
             if (l != null) l.onQueueDone(ok, fail, pubFail);
             Diag.op("DL", "队列结束：成功 " + ok + "，失败 " + fail
                     + (pubFail > 0 ? "，已下载但存入相册失败 " + pubFail : ""));
-            stopForeground(true);
-            stopSelf();
+            main.post(() -> {
+                RUNNING.set(false);
+                startWorkerOrFinish();
+            });
         }
     }
 
     private void downloadOne(Job job) throws Exception {
-        PtpIpClient client = AppState.get().client;
-        if (client == null) throw new JobFailException(KIND_OTHER, "PTP 客户端不存在（未连接）");
-        SharedPreferences prefs = getSharedPreferences("guga_tuchuan", MODE_PRIVATE);
-        Set<String> done = new HashSet<>(prefs.getStringSet("done_files", new HashSet<>()));
-        File dir = new File(getExternalFilesDir(null), "incoming");
-        //noinspection ResultOfMethodCallIgnored
-        dir.mkdirs();
-        File part = new File(dir, job.filename + ".part");
-        File fin = new File(dir, job.filename);
-
-        // v0.6.4：上次已完整下载、但存入相册失败（或发布前进程退出）的成品还躺在 incoming——
-        // 长度与任务一致就只重试发布、不重下整文件；长度对不上视为残件，删除后走正常下载
-        if (fin.exists()) {
-            if (job.size > 0 && fin.length() == job.size) {
-                Diag.op("DL", job.filename + " 已有完整成品在 App 目录（上次存入相册未完成），只重试存入相册");
-                try {
-                    publishToGallery(fin, job.filename);
-                } catch (Exception pe) {
-                    throw new JobFailException(KIND_PUBLISH, "已下载，但存入相册失败：" + pe.getMessage());
-                }
-                //noinspection ResultOfMethodCallIgnored
-                fin.delete();
-                done.add(job.filename);
-                prefs.edit().putStringSet("done_files", done).apply();
-                DownloadRecord.add(getApplicationContext(), job.filename, job.handle, job.size);
-                Diag.op("DL", "完成并已存入相册 Pictures/QingmuTuchuan/" + job.filename + "（发布重试，未重新下载）");
-                return;
+        PtpIpClient client = job.client;
+        requireCurrentCamera(job);
+        if (!client.isConnected()) {
+            if (!client.reconnect(AppState.get().network)) {
+                throw new JobFailException(KIND_IO, "相机已断开，自动重连失败。重新连接后可再试");
             }
-            Diag.op("DL", job.filename + " 在 App 目录的旧成品长度与任务不符（" + fin.length()
-                    + " vs " + job.size + "），删除后重新下载");
-            //noinspection ResultOfMethodCallIgnored
-            fin.delete();
+            reportReconnected(job);
         }
-        if (done.contains(job.filename)) {
-            Diag.op("DL", job.filename + " 已在相册记录中，跳过");
+        requireCurrentCamera(job);
+        PtpIpClient.ObjectInfo fresh = client.getObjectInfo(job.handle);
+        if (!GallerySelection.matchesCamera(new PhotoItem(job.handle, job.expected), fresh)) {
+            InfoCache.evict(job.storageIdentity, job.handle);
+            throw new JobFailException(KIND_OTHER, "相机文件信息已变化，未下载。请重新读取照片后再选");
+        }
+        if (fresh.size <= 0) throw new JobFailException(KIND_LENGTH, "相机未报告有效文件长度，原片未写入相册");
+        File external = getExternalFilesDir(null);
+        File dir = new File(external != null ? external : getFilesDir(), "incoming-v2");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new JobFailException(KIND_OTHER, "无法创建下载目录");
+        String key = TransferFiles.key(client.getCameraGuidHex(), job.storageIdentity, job.handle, fresh,
+                client.localTransferIdentity());
+        File part = new File(dir, key + ".part");
+        File fin = new File(dir, key + ".ready");
+        if (fin.isFile() && fin.length() == fresh.size) {
+            saveVerified(job, fin, fresh.size, key);
             return;
         }
-        // v0.6.4 队列会话自愈（单 Job 侧）：会话已断开（含队列层强制断开的情形）先重连重建再开下
-        if (!client.isConnected()) {
-            Diag.op("DL", job.filename + "：会话已断开，先自动重连再下载");
-            if (!client.reconnect(AppState.get().network)) {
-                throw new JobFailException(KIND_IO, "会话已断开且自动重连失败");
-            }
-        }
-
         boolean fullRetried = false;
         int ioCycles = 0;
-        final long[] expect = { job.size }; // 期望大小：默认任务值；v0.6.3 缓存冲突重取 Info 后可被修正
-        boolean cacheRefreshed = false;
-        downloadAttempt:
+        final long[] expect = {fresh.size};
         while (true) {
-          while (true) {
+            requireCurrentCamera(job);
             long offset = part.exists() ? part.length() : 0;
             if (expect[0] > 0 && offset > expect[0]) {
                 Diag.op("DL", ".part 比目标还大，删除重下：" + job.filename);
                 //noinspection ResultOfMethodCallIgnored
-                part.delete(); offset = 0;
+                discardIncomplete(part); offset = 0;
             }
             if (expect[0] > 0 && offset == expect[0] && offset > 0) {
                 Diag.op("DL", job.filename + " .part 已完整，直接进入发布");
@@ -277,15 +286,14 @@ public class DownloadService extends Service {
             Diag.op("DL", "开始下载 " + job.filename + " 总 " + PhotoItem.fmtSize(expect[0])
                     + (offset > 0 ? "，从偏移 " + offset + " 续传" : "，整文件"));
             try (FileOutputStream fos = new FileOutputStream(part, offset > 0)) {
-                final long off0 = offset;
                 final long[] lastNotify = {0};
                 client.downloadObject(job.handle, expect[0], offset, fos, doneBytes -> {
                     // client 回调口径统一为「文件内绝对字节数」（整传从 0 起、续传含已有偏移）
-                    Listener l = listener;
-                    if (l != null) l.onProgress(job, doneBytes);
-                    long now = System.currentTimeMillis();
-                    if (now - lastNotify[0] > 400) {
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - lastNotify[0] > 200 || doneBytes == expect[0]) {
                         lastNotify[0] = now;
+                        Listener l = listener;
+                        if (l != null) l.onProgress(job, doneBytes);
                         int pct = expect[0] > 0 ? (int) (doneBytes * 100 / expect[0]) : -1;
                         notifyProgress(job.filename + "  " + PhotoItem.fmtSize(doneBytes) + "/" + PhotoItem.fmtSize(expect[0]), pct);
                     }
@@ -305,7 +313,13 @@ public class DownloadService extends Service {
                     if (ioCycles > 4) throw new JobFailException(KIND_IO, "多次断线重连失败");
                     if (!client.isConnected()) {
                         boolean rok = client.reconnect(AppState.get().network);
-                        if (!rok) throw new JobFailException(KIND_IO, "自动重连失败");
+                        if (!rok) throw new JobFailException(KIND_IO, "自动重连失败，已保留下载进度");
+                        reportReconnected(job);
+                    }
+                    requireCurrentCamera(job);
+                    PtpIpClient.ObjectInfo again = client.getObjectInfo(job.handle);
+                    if (!GallerySelection.matchesCamera(new PhotoItem(job.handle, fresh), again)) {
+                        throw new JobFailException(KIND_OTHER, "重连后文件信息不一致，未继续写入");
                     }
                 } else if (e.responseCode == PtpIpClient.RC_PARTIAL_REJECTED) {
                     // v0.6.4：续拉被相机以响应码拒绝（整流提前收尾 + Partial 不给的组合）——
@@ -317,7 +331,7 @@ public class DownloadService extends Service {
                         fullRetried = true;
                         long realPart = part.exists() ? part.length() : 0;
                         //noinspection ResultOfMethodCallIgnored
-                        part.delete();
+                        discardIncomplete(part);
                         Diag.op("DL", "已删 .part（实际已收 " + realPart + " B），降级整文件 GetObject 重下");
                     } else {
                         throw new JobFailException(KIND_PROTO_RC, "相机拒绝分块下载、整文件重下亦失败：" + e.getMessage());
@@ -329,7 +343,7 @@ public class DownloadService extends Service {
                         fullRetried = true;
                         long realPart = part.exists() ? part.length() : 0;
                         //noinspection ResultOfMethodCallIgnored
-                        part.delete();
+                        discardIncomplete(part);
                         Diag.op("DL", "已删 .part（实际已收 " + realPart + " B），降级整文件 GetObject 重下");
                     } else {
                         throw new JobFailException(KIND_PROTO_RC, "相机返回错误 rc=" + rcText(e.responseCode));
@@ -338,60 +352,39 @@ public class DownloadService extends Service {
             }
         }
 
-            long got = part.exists() ? part.length() : 0;
-            if (expect[0] > 0 && got != expect[0]) {
-                // v0.6.3 缓存错位保护：期望大小来自跨会话缓存且与实收冲突——句柄可能已被复用/缓存错位：
-                // 淘汰该条缓存，向相机重取 Info 一次；相机现报不同就以相机为准写回缓存并整轮重下，
-                // 现报相同/无效则不纠缠，按真实的长度校验失败收场
-                if (job.sizeFromCache && !cacheRefreshed) {
-                    cacheRefreshed = true;
-                    String skey = AppState.get().storageIdentity;
-                    InfoCache.evict(skey, job.handle);
-                    try {
-                        PtpIpClient.ObjectInfo fresh = client.getObjectInfo(job.handle);
-                        if (fresh != null && fresh.size > 0 && fresh.size != expect[0]) {
-                            Diag.op("CACHE", "下载长度与缓存大小不符（缓存 " + expect[0] + " B，相机现报 " + fresh.size
-                                    + " B）：" + job.filename + "——已淘汰缓存并写回现报值，按现报大小重下");
-                            expect[0] = fresh.size;
-                            InfoCache.put(skey, fresh, job.handle);
-                            if (part.exists() && part.length() > expect[0]) {
-                                //noinspection ResultOfMethodCallIgnored
-                                part.delete();
-                            }
-                            continue downloadAttempt;
-                        }
-                        Diag.op("CACHE", "下载长度与缓存大小不符，重取 Info 后相机现报 "
-                                + (fresh != null ? fresh.size : -1) + " B（与缓存一致或无效）："
-                                + job.filename + "——按真实传输失败处理");
-                    } catch (Exception ce) {
-                        Diag.op("CACHE", "缓存冲突后重取 Info 失败：" + ce.getMessage());
-                    }
-                }
-                throw new JobFailException(KIND_LENGTH, "长度校验失败：期望 " + expect[0] + " 实际 " + got);
-            }
-            break;
+        long got = part.exists() ? part.length() : 0;
+        if (got != expect[0]) {
+            throw new JobFailException(KIND_LENGTH, "长度校验失败：期望 " + expect[0] + "，实际 " + got);
         }
-        //noinspection ResultOfMethodCallIgnored
-        if (fin.exists()) fin.delete();
-        if (!part.renameTo(fin)) throw new JobFailException(KIND_OTHER, ".part 改名失败");
-        // v0.6.4：发布（存入相册）与传输分开成败——文件已完整落盘，发布失败不再算「下载失败」：
-        // 成品保留在 incoming、登记已下载，队列汇总单列；下次点下载只重试发布（见 downloadOne 头部）
+        if (!part.renameTo(fin)) throw new JobFailException(KIND_OTHER, "无法保存已校验的临时原片");
+        saveVerified(job, fin, got, key);
+    }
+
+    private void requireCurrentCamera(Job job) throws JobFailException {
+        if (job.client == null || job.client != AppState.get().client) {
+            throw new JobFailException(KIND_IO, "相机已切换或断开，旧队列不会下载到新相机");
+        }
+    }
+
+    private void reportReconnected(Job job) {
+        Listener l = listener;
+        if (l != null) l.onCameraReconnected(job);
+    }
+
+    private static void discardIncomplete(File part) throws JobFailException {
+        if (part.exists() && !part.delete()) throw new JobFailException(KIND_OTHER, "无法重置未完成的传输文件");
+    }
+
+    private void saveVerified(Job job, File file, long size, String key) throws JobFailException {
         try {
-            publishToGallery(fin, job.filename);
-        } catch (Exception pe) {
-            done.add(job.filename);
-            prefs.edit().putStringSet("done_files", done).apply();
-            DownloadRecord.add(getApplicationContext(), job.filename, job.handle, job.size);
+            publishToGallery(file, job.filename);
+        } catch (Exception e) {
             throw new JobFailException(KIND_PUBLISH,
-                    "已下载，但存入相册失败：" + pe.getMessage() + "（成品保留在 App 目录，再次点下载将只重试存入）");
+                    "相册保存失败：" + e.getMessage() + "（已保留完整文件；再次下载只重试保存）");
         }
-        //noinspection ResultOfMethodCallIgnored
-        fin.delete();
-        done.add(job.filename);
-        prefs.edit().putStringSet("done_files", done).apply();
-        // v0.3：同步登记到已下载记录（图库角标/未下载筛选/自动回传去重的统一数据源）
-        DownloadRecord.add(getApplicationContext(), job.filename, job.handle, job.size);
-        Diag.op("DL", "完成并已存入相册 Pictures/QingmuTuchuan/" + job.filename);
+        DownloadRecord.add(getApplicationContext(), job.filename, job.handle, size, key);
+        if (!file.delete()) Diag.op("DL", "已存入相册，临时文件待清理");
+        Diag.op("DL", "完成并已存入相册：" + job.filename);
     }
 
     /** 响应码文案：相机真实响应码（正数）用十六进制，内部负数码用十进制原样 */
@@ -401,13 +394,17 @@ public class DownloadService extends Service {
 
     private void publishToGallery(File src, String filename) throws Exception {
         // v0.4.2 起统一走 AlbumSaver（旧实现误用 Files 集合写 Pictures，API 29+ 必失败，同出片 bug）
-        AlbumSaver.saveToAlbum(this, src, filename, mimeOf(filename), "Pictures/QingmuTuchuan", false);
+        String mime = mimeOf(filename);
+        String directory = mime.startsWith("video/") ? "Movies/QingmuTuchuan" : "Pictures/QingmuTuchuan";
+        if (getPackageName().endsWith(".rebuild")) directory += "-Preview";
+        AlbumSaver.saveToAlbum(this, src, filename, mime, directory, true);
     }
 
     private static String mimeOf(String filename) {
         String f = filename.toUpperCase();
         if (f.endsWith(".JPG") || f.endsWith(".JPEG")) return "image/jpeg";
         if (f.endsWith(".NEF")) return "image/x-nikon-nef";
+        if (f.endsWith(".NRW")) return "image/x-nikon-nrw";
         if (f.endsWith(".MP4")) return "video/mp4";
         if (f.endsWith(".MOV")) return "video/quicktime";
         return "application/octet-stream";

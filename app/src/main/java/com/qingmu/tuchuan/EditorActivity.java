@@ -57,9 +57,8 @@ public class EditorActivity extends Activity {
     private final List<TextView> qualityChips = new ArrayList<>();
 
     private Uri savedUri;
-    private boolean dirty = true;   // 当前设置尚未保存
+    private ExportSettings savedSettings;
     private boolean exporting = false;
-    private boolean pendingShare = false;
 
     private ImageView previewIv;
     private TextView statusTv, strengthValTv, saveInfoTv, exportTv;
@@ -305,7 +304,6 @@ public class EditorActivity extends Activity {
             TextView c = chip(Frames.NAMES[i]);
             c.setOnClickListener(v -> {
                 template = idx;
-                dirty = true;
                 refreshFrameChips();
                 Diag.op("EDIT", "边框模板 → " + Frames.NAMES[idx]);
                 scheduleRender();
@@ -410,7 +408,7 @@ public class EditorActivity extends Activity {
             @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
                 strength = progress;
                 strengthValTv.setText(String.valueOf(progress));
-                if (fromUser && filterIdx >= 0) { dirty = true; scheduleRender(); }
+                if (fromUser && filterIdx >= 0) scheduleRender();
             }
             @Override public void onStartTrackingTouch(SeekBar sb) {}
             @Override public void onStopTrackingTouch(SeekBar sb) {}
@@ -465,7 +463,6 @@ public class EditorActivity extends Activity {
 
     private void setFilter(int idx) {
         filterIdx = idx;
-        dirty = true;
         refreshFilterChips();
         Diag.op("EDIT", "静态滤镜 → " + (idx < 0 ? "原图" : Filters.NAMES[idx]
                 + (Filters.isLog(idx) ? "（通用近似，非尼康官方 N-Log 曲线）" : Filters.noteSuffix(idx))
@@ -503,7 +500,6 @@ public class EditorActivity extends Activity {
             TextView c = chip(QUALITY_LABELS[i]);
             c.setOnClickListener(v -> {
                 quality = q;
-                dirty = true; // 已保存的成品是旧画质，分享前需按新画质重导
                 getSharedPreferences("guga_tuchuan", MODE_PRIVATE).edit()
                         .putInt("edit_quality", q).apply();
                 refreshQualityChips();
@@ -536,7 +532,7 @@ public class EditorActivity extends Activity {
         col.addView(row, rlp);
         saveBtn.setOnClickListener(v -> startExport(false));
         shareBtn.setOnClickListener(v -> {
-            if (savedUri != null && !dirty) doShare();
+            if (savedUri != null && currentExportSettings().matches(savedSettings)) doShare();
             else startExport(true); // 设置变过/还没存：先按当前设置导出，再自动分享
         });
         return col;
@@ -551,6 +547,8 @@ public class EditorActivity extends Activity {
         final Bitmap src = srcPreview;
         final ExifMeta m = meta;
         bg.execute(() -> {
+            // Slider drags can enqueue many revisions; render only the latest requested one.
+            if (seq != renderSeq.get()) return;
             Bitmap out;
             if (tpl == Frames.NONE && fidx < 0) {
                 out = src; // 无边框无滤镜：直接用原预览，不额外分配
@@ -559,7 +557,7 @@ public class EditorActivity extends Activity {
             }
             final Bitmap fout = out;
             runOnUiThread(() -> {
-                if (seq != renderSeq.get() || isFinishing()) {
+                if (seq != renderSeq.get() || isFinishing() || isDestroyed()) {
                     if (fout != src) fout.recycle();
                     return;
                 }
@@ -571,10 +569,13 @@ public class EditorActivity extends Activity {
         });
     }
 
+    private ExportSettings currentExportSettings() {
+        return new ExportSettings(template, filterIdx, strength, quality);
+    }
+
     private void startExport(final boolean thenShare) {
         if (exporting || srcUri == null) return;
         exporting = true;
-        pendingShare = thenShare;
         saveBtn.setEnabled(false);
         shareBtn.setEnabled(false);
         exportBar.setVisibility(View.VISIBLE);
@@ -582,29 +583,33 @@ public class EditorActivity extends Activity {
         Diag.op("EDIT", "开始导出（模板=" + Frames.NAMES[template] + "，滤镜="
                 + (filterIdx >= 0 ? Filters.NAMES[filterIdx] + Filters.noteSuffix(filterIdx) + " " + strength + "%" : "无")
                 + "，画质=" + quality + "）");
-        final int tpl = template, fidx = filterIdx, str = strength, q = quality;
+        final ExportSettings requested = currentExportSettings();
         final ExifMeta m = meta;
         bg.execute(() -> {
             try {
                 final ImageEditor.ExportResult r = ImageEditor.exportFull(
-                        EditorActivity.this, srcUri, tpl, fidx, str, m, srcName, q);
+                        EditorActivity.this, srcUri, requested.frame, requested.filter,
+                        requested.strength, m, srcName, requested.quality);
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     exporting = false;
                     saveBtn.setEnabled(true);
                     shareBtn.setEnabled(true);
                     exportBar.setVisibility(View.GONE);
                     savedUri = r.uri;
-                    dirty = false;
+                    savedSettings = requested;
                     String note = "已保存到相册 QingmuTuchuan/Edited/" + r.displayName
                             + "（" + r.width + "×" + r.height + (r.scaledDown ? "，内存不足降尺寸导出" : "") + "）";
-                    exportTv.setText(note);
-                    Toast.makeText(EditorActivity.this, note, Toast.LENGTH_LONG).show();
-                    if (pendingShare) { pendingShare = false; doShare(); }
+                    boolean stillCurrent = currentExportSettings().matches(savedSettings);
+                    exportTv.setText(stillCurrent ? note : note + "\n设置已更改，点保存或分享生成新成品。");
+                    Toast.makeText(EditorActivity.this, stillCurrent ? note : "已保留刚才的成品，当前设置尚未导出",
+                            Toast.LENGTH_LONG).show();
+                    if (thenShare && stillCurrent) doShare();
                 });
             } catch (final Exception e) {
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     exporting = false;
-                    pendingShare = false;
                     saveBtn.setEnabled(true);
                     shareBtn.setEnabled(true);
                     exportBar.setVisibility(View.GONE);

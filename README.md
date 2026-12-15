@@ -74,7 +74,7 @@
 
 ## 📦 安装
 
-到本仓库的 **Releases** 下载最新 APK 直接安装（安卓 8.0+）。当前最新版 v0.6.4（v0.5.0 起 App 内也可自动检查更新，见更新日志）。
+到本仓库的 **Releases** 下载最新 APK 直接安装（安卓 8.0+）。最新正式版见 [GitHub Releases](https://github.com/tsingmuchoy/qingmu-tuchuan/releases/latest)；应用内可检查更新。
 
 ## ✍️ 作者
 

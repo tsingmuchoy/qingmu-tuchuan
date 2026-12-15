@@ -10,10 +10,10 @@ public final class AppState {
     private static final AppState INST = new AppState();
     public static AppState get() { return INST; }
 
-    public PtpIpClient client;
+    public volatile PtpIpClient client;
     public CameraWifi wifi;
     /** PTP Socket 应走的网络：AP 模式=相机热点 Network；STA 模式=null（默认局域网路由） */
-    public Network network;
+    public volatile Network network;
     public PtpIpClient.DeviceInfo deviceInfo;
     public CameraProfile profile = CameraProfile.DEFAULT;
     public int battery = -1;

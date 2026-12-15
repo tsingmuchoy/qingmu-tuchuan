@@ -165,12 +165,14 @@ public class PtpIpClient {
     }
 
     // ---- 状态 ----
+    private final String transferIdentity = java.util.UUID.randomUUID().toString();
+    String localTransferIdentity() { return transferIdentity; }
     private final byte[] initiatorGuid;
     private final String initiatorName;
     private String host = DEFAULT_HOST;
     private int port = DEFAULT_PORT;
 
-    private Socket cmdSock, evtSock;
+    private volatile Socket cmdSock, evtSock;
     private InputStream cmdIn, evtIn;
     private OutputStream cmdOut, evtOut;
     private Thread evtThread, heartbeatThread;
@@ -195,7 +197,8 @@ public class PtpIpClient {
     private volatile String lastOpDesc = "（无）";
     private volatile int lastOpRc = 0;
     private volatile String lastIoDetail = "（无）";
-    private volatile int cmdSoTimeoutMs = 30000;
+    private static final int COMMAND_TIMEOUT_MS = 30000;
+    private static final int EVENT_INIT_TIMEOUT_MS = 4500;
 
     /** 当前连接是否为 STA（连接至 PC）模式 */
     public boolean isStaSession() { return staSession; }
@@ -215,7 +218,7 @@ public class PtpIpClient {
 
     private static int prioOf(int opCode) {
         if (opCode == OP_GET_OBJECT_INFO) return PRIO_INFO;
-        if (opCode == OP_GET_THUMB) return PRIO_THUMB;
+        if (opCode == OP_GET_THUMB || opCode == NK_GET_LIVE_VIEW_IMG) return PRIO_THUMB;
         return PRIO_USER;
     }
 
@@ -264,14 +267,6 @@ public class PtpIpClient {
                 cmdOwner = null; cmdHoldCount = 0;
                 cmdGate.notifyAll();
             }
-        }
-    }
-
-    /** 调节命令通道读超时（socket SO_TIMEOUT 本就是「无字节停顿」超时：每次读到数据即重新计） */
-    public synchronized void setCmdSoTimeout(int ms) {
-        cmdSoTimeoutMs = ms;
-        if (cmdSock != null) {
-            try { cmdSock.setSoTimeout(ms); } catch (Exception ignore) {}
         }
     }
 
@@ -336,7 +331,10 @@ public class PtpIpClient {
     }
 
     public synchronized void connect(Network network, String h, int p) throws IOException {
+        closing = true;
+        connected = false;
         closeQuietly();
+        try {
         closing = false;
         staSession = (network == null);
         this.host = h; this.port = p;
@@ -344,7 +342,7 @@ public class PtpIpClient {
         cmdSock = newSocket(network);
         cmdSock.connect(new InetSocketAddress(h, p), 8000);
         cmdSock.setTcpNoDelay(true);
-        cmdSock.setSoTimeout(cmdSoTimeoutMs);
+        cmdSock.setSoTimeout(COMMAND_TIMEOUT_MS);
         cmdIn = cmdSock.getInputStream();
         cmdOut = cmdSock.getOutputStream();
 
@@ -388,7 +386,7 @@ public class PtpIpClient {
             for (int attempt = 1; attempt <= 3 && evtSock == null; attempt++) {
                 Socket s = newSocket(network);
                 try {
-                    s.connect(new InetSocketAddress(h, p), 8000);
+                    s.connect(new InetSocketAddress(h, p), 2500);
                     evtSock = s;
                 } catch (IOException ce) {
                     lastConnErr = ce;
@@ -400,6 +398,7 @@ public class PtpIpClient {
                 }
             }
             if (evtSock == null) throw lastConnErr != null ? lastConnErr : new IOException("事件通道 connect 失败");
+            evtSock.setSoTimeout(EVENT_INIT_TIMEOUT_MS);
             evtSock.setTcpNoDelay(true);
             evtIn = evtSock.getInputStream();
             evtOut = evtSock.getOutputStream();
@@ -415,6 +414,7 @@ public class PtpIpClient {
                 throw new IOException("事件通道 InitFail reason=" + ereason);
             }
             if (eack.type != PKT_INIT_EVT_ACK) throw new IOException("InitEventAck 异常 type=" + eack.type);
+            evtSock.setSoTimeout(0); // heartbeat owns idle detection after handshake
             eventOk = true;
             Diag.op("PTPIP", "事件通道就绪");
         } catch (Exception e) {
@@ -428,10 +428,20 @@ public class PtpIpClient {
             startEventThread();
             startHeartbeat();
         }
+        } catch (IOException | RuntimeException failure) {
+            closing = true;
+            connected = false;
+            closeQuietly();
+            throw failure;
+        }
     }
 
     /** 断线重连（指数退避 1/2/4/8/15s），成功后重建 PTP 会话 */
-    public synchronized boolean reconnect(Network network) {
+    public boolean reconnect(Network network) {
+        try { gateAcquire(PRIO_USER); }
+        catch (PtpException interrupted) { return false; }
+        try {
+        if (connected) return true;
         int[] delays = {1000, 2000, 4000, 8000, 15000};
         for (int i = 0; i < delays.length; i++) {
             try { Thread.sleep(delays[i]); } catch (InterruptedException e) { return false; }
@@ -440,16 +450,27 @@ public class PtpIpClient {
             try {
                 connect(network);
                 openSession();
+                applyProfile(profile);
                 Diag.op("PTPIP", "重连成功，会话已重建");
                 return true;
             } catch (Exception e) {
                 Diag.op("PTPIP", "重连失败：" + e.getMessage());
+                disconnect();
             }
         }
         return false;
+        } finally { gateRelease(); }
     }
 
-    public synchronized void disconnect() {
+    public void disconnect() {
+        try { gateAcquire(PRIO_USER); }
+        catch (PtpException interrupted) { return; }
+        try {
+        synchronized (this) { disconnectInsideGate(); }
+        } finally { gateRelease(); }
+    }
+
+    private void disconnectInsideGate() {
         closing = true;
         if (connected) {
             try { closeSession(); } catch (Exception ignore) {}
@@ -479,10 +500,12 @@ public class PtpIpClient {
 
     private void startEventThread() {
         final InputStream in = evtIn;
+        final Socket eventSocket = evtSock;
         evtThread = new Thread(() -> {
             try {
                 while (!closing && connected) {
                     Packet pkt = readPacket(in);
+                    if (evtSock != eventSocket) return;
                     lastEvtRxMs = System.currentTimeMillis();
                     switch (pkt.type) {
                         case PKT_EVENT: {
@@ -518,7 +541,7 @@ public class PtpIpClient {
             } catch (Exception e) {
                 if (!closing && connected) {
                     Diag.op("EVENT", "事件通道断裂：" + e.getMessage());
-                    markDead("事件通道断裂：" + e.getMessage());
+                    degradeEventChannel(eventSocket, "事件通道断裂：" + e.getMessage());
                 }
             }
         }, "ptpip-event");
@@ -527,19 +550,20 @@ public class PtpIpClient {
     }
 
     private void startHeartbeat() {
+        final Socket eventSocket = evtSock;
         heartbeatThread = new Thread(() -> {
             while (!closing && connected) {
                 try { Thread.sleep(10000); } catch (InterruptedException e) { return; }
-                if (!connected || closing) return;
+                if (!connected || closing || evtSock != eventSocket) return;
                 try { sendEventPacket(PKT_PING); } catch (Exception e) {
                     Diag.op("EVENT", "心跳 Ping 发送失败：" + e.getMessage());
-                    markDead("心跳失败");
+                    degradeEventChannel(eventSocket, "心跳失败");
                     return;
                 }
                 long silent = System.currentTimeMillis() - lastEvtRxMs;
                 if (silent > 45000) {
                     Diag.op("EVENT", "事件通道静默 " + silent + "ms，判定连接已死");
-                    markDead("事件通道静默超时");
+                    degradeEventChannel(eventSocket, "事件通道静默超时");
                     return;
                 }
                 // 空闲保活（命令通道）：尼康机身有空闲计时器，长时间无事务会被关会话。
@@ -561,6 +585,17 @@ public class PtpIpClient {
         }, "ptpip-heartbeat");
         heartbeatThread.setDaemon(true);
         heartbeatThread.start();
+    }
+
+    private synchronized void degradeEventChannel(Socket expected, String reason) {
+        if (expected == null || evtSock != expected || closing) return;
+        eventOk = false;
+        try { expected.close(); } catch (IOException ignore) {}
+        evtSock = null; evtIn = null; evtOut = null;
+        if (evtThread != null) evtThread.interrupt();
+        if (heartbeatThread != null) heartbeatThread.interrupt();
+        evtThread = null; heartbeatThread = null;
+        Diag.op("EVENT", reason + "；保留命令通道，下载和手动控制不被事件掉线打断");
     }
 
     private synchronized void sendEventPacket(int type) throws IOException {
@@ -618,7 +653,12 @@ public class PtpIpClient {
     }
 
     private Result transactInternal(int opCode, int[] params, byte[] dataOut, DataSink sink) throws PtpException {
-        gateAcquire(prioOf(opCode)); // v0.6.3 优先级门替代旧 cmdLock 串行（口径见 gateAcquire 处注释）
+        return transactInternal(opCode, params, dataOut, sink, prioOf(opCode));
+    }
+
+    private Result transactInternal(int opCode, int[] params, byte[] dataOut, DataSink sink, int priority)
+            throws PtpException {
+        gateAcquire(priority);
         try {
             if (!connected || cmdOut == null) throw new PtpException("未连接", new IOException("not connected"));
             // 事务 ID 由 transact 统一分配递增（v0.2 审计修复：原实现各调用方手动 ++，异常路径会漏增导致 tid 复用）
@@ -635,6 +675,10 @@ public class PtpIpClient {
             for (int i = 0; i < n; i++) Le.put32(req, 18 + 4 * i, params[i]);
             String opName = "0x" + Integer.toHexString(opCode);
             try {
+                int timeout = opCode == OP_GET_OBJECT || opCode == OP_GET_PARTIAL_OBJECT
+                        ? DL_STALL_TIMEOUT_MS : opCode == NK_GET_LIVE_VIEW_IMG ? 8000
+                        : priority == PRIO_INFO ? 10000 : COMMAND_TIMEOUT_MS;
+                cmdSock.setSoTimeout(timeout); // set only after owning the command gate
                 drainStalePackets(opName, tid); // v0.6.4：事务边界流同步自检（正常时必为零残包）
                 writeAll(cmdOut, req);
                 if (dataOut != null) sendDataPhase(tid, dataOut);
@@ -889,7 +933,15 @@ public class PtpIpClient {
 
     /** 读属性描述（取值集合/当前值/可写性全由相机自报）；失败抛 PtpException（带 rc） */
     public DevicePropDesc getDevicePropDesc(int code) throws PtpException {
-        Result r = transact(OP_GET_DEVICE_PROP_DESC, new int[]{code}, null);
+        return getDevicePropDesc(code, PRIO_USER);
+    }
+
+    DevicePropDesc getDevicePropDescBackground(int code) throws PtpException {
+        return getDevicePropDesc(code, PRIO_INFO);
+    }
+
+    private DevicePropDesc getDevicePropDesc(int code, int priority) throws PtpException {
+        Result r = transactInternal(OP_GET_DEVICE_PROP_DESC, new int[]{code}, null, null, priority);
         Cursor c = new Cursor(r.data);
         DevicePropDesc d = new DevicePropDesc();
         d.code = c.u16();
@@ -1249,9 +1301,6 @@ public class PtpIpClient {
      */
     public void downloadObject(int handle, long totalSize, long startOffset,
                                OutputStream out, Progress progress) throws PtpException, IOException {
-        int prevTimeout = cmdSoTimeoutMs;
-        setCmdSoTimeout(DL_STALL_TIMEOUT_MS);
-        try {
             long offset = startOffset > 0 ? startOffset : 0;
             long declared = -1;
             // ---- 阶段 1：整流（仅从 0 开始时） ----
@@ -1329,9 +1378,6 @@ public class PtpIpClient {
             if (expected > 0 && offset != expected) {
                 throw new PtpException("长度仍不完整：已收 " + offset + " 期望 " + expected, RC_RESUME_EXHAUSTED);
             }
-        } finally {
-            setCmdSoTimeout(prevTimeout);
-        }
     }
 
     // ================= 包 IO =================

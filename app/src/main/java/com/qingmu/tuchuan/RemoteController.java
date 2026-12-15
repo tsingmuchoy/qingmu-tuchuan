@@ -80,6 +80,11 @@ public class RemoteController {
     private final ConcurrentHashMap<String, Integer> failCounts = new ConcurrentHashMap<>();
 
     private volatile boolean lvOn = false;
+    private volatile boolean lvWanted;
+    private volatile boolean shuttingDown;
+    private volatile long lvGeneration;
+    private final java.util.concurrent.atomic.AtomicBoolean loadingQuick = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean loadingAll = new java.util.concurrent.atomic.AtomicBoolean();
     private Thread pullThread, decodeThread, paceThread;
     private volatile boolean histEnabled = true;
 
@@ -272,7 +277,9 @@ public class RemoteController {
      */
     public void loadProps(final int storageId) {
         if (!featureAllowed(F_PROPS_READ)) { ui.onStatus("状态面板被机型 profile 锁定"); return; }
+        if (!loadingAll.compareAndSet(false, true)) return;
         exec.execute(() -> {
+          try {
             boolean authoritative = !supportedPropCodes.isEmpty();
             java.util.LinkedHashSet<Integer> codes = new java.util.LinkedHashSet<>();
             if (authoritative) codes.addAll(supportedPropCodes);
@@ -283,17 +290,29 @@ public class RemoteController {
             codes.add(PtpIpClient.PROP_FOCUS_METERING);
             codes.remove(PtpIpClient.PROP_NIKON_LIVE_VIEW_IMAGE_SIZE);
             java.util.Map<Integer, PtpIpClient.DevicePropDesc> fetched = new java.util.HashMap<>();
-            int skipped = 0;
-            for (int code : codes) {
-                try {
-                    fetched.put(code, client.getDevicePropDesc(code));
-                } catch (Exception e) {
-                    skipped++;
-                    if (authoritative || CamProps.DEFS.contains(CamProps.byCode(code))) {
-                        // 自报支持却读不到 desc：值得点名（面板会置灰），但只汇总记一行防刷屏
+            java.util.Iterator<Integer> pending = codes.iterator();
+            // Give each read its own queue turn: a monitor toggle or parameter write can get in between.
+            exec.execute(new Runnable() {
+                private int skipped;
+                @Override public void run() {
+                    if (!client.isConnected() || shuttingDown) { loadingAll.set(false); return; }
+                    if (pending.hasNext()) {
+                        int code = pending.next();
+                        try { fetched.put(code, client.getDevicePropDescBackground(code)); }
+                        catch (Exception e) { skipped++; }
+                        if (!shuttingDown) exec.execute(this);
+                        return;
                     }
+                    try { finishProps(storageId, authoritative, codes, fetched, skipped); }
+                    finally { loadingAll.set(false); }
                 }
-            }
+            });
+          } catch (RuntimeException e) { loadingAll.set(false); throw e; }
+        });
+    }
+
+    private void finishProps(int storageId, boolean authoritative, Set<Integer> codes,
+                             java.util.Map<Integer, PtpIpClient.DevicePropDesc> fetched, int skipped) {
             List<PropItem> items = new ArrayList<>();
             // 组装顺序：分组 → 目录序；目录外的码（厂商私有）按码升序落其他组末尾
             List<Integer> unknown = new ArrayList<>();
@@ -334,6 +353,23 @@ public class RemoteController {
             if (battery >= 0) cachedBattery = battery;
             checkCameraClock(items);
             ui.onProps(items, remain, battery);
+    }
+
+    public void loadQuickProps() {
+        if (shuttingDown || !featureAllowed(F_PROPS_READ) || !loadingQuick.compareAndSet(false, true)) return;
+        exec.execute(() -> {
+            try {
+                List<PropItem> changed = new ArrayList<>();
+                for (int code : new int[]{PtpIpClient.PROP_EXPOSURE_PROGRAM, PtpIpClient.PROP_F_NUMBER,
+                        PtpIpClient.PROP_EXPOSURE_TIME, PtpIpClient.PROP_EXPOSURE_INDEX,
+                        PtpIpClient.PROP_EXPOSURE_BIAS, PtpIpClient.PROP_WHITE_BALANCE}) {
+                    if (!client.isConnected()) break;
+                    try { changed.add(upsertCache(CamProps.defOf(code), client.getDevicePropDesc(code))); }
+                    catch (PtpIpClient.PtpException ignore) {}
+                }
+                ui.onPropsChanged(changed);
+                if (changed.isEmpty()) ui.onStatus("相机未返回可用参数，请检查连接和机身当前模式");
+            } finally { loadingQuick.set(false); }
         });
     }
 
@@ -417,7 +453,24 @@ public class RemoteController {
     public void setProp(final PropItem item, final PtpIpClient.PropValue chosen) {
         if (!featureAllowed(F_PROPS_WRITE)) { ui.onStatus("参数调节未解锁（机型未验证）"); return; }
         exec.execute(() -> {
+            if (!client.isConnected()) { ui.onPropUpdated(item, false, "相机已断开，未写入"); return; }
+            try {
+                PtpIpClient.DevicePropDesc fresh = client.getDevicePropDesc(item.def.code);
+                if (!fresh.writable() || fresh.datatype != chosen.datatype) {
+                    item.desc = fresh;
+                    upsertCache(item.def, fresh);
+                    ui.onPropUpdated(item, false, "当前机身模式不允许调节");
+                    return;
+                }
+            } catch (PtpIpClient.PtpException e) {
+                ui.onPropUpdated(item, false, "无法读取当前参数，未写入");
+                return;
+            }
             int rc = client.setDevicePropValue(item.def.code, chosen);
+            if (rc == PtpIpClient.RC_DEVICE_BUSY) {
+                sleepQuiet(140);
+                rc = client.setDevicePropValue(item.def.code, chosen);
+            }
             if (rc != PtpIpClient.RC_OK) {
                 ui.onPropUpdated(item, false, "相机拒绝写入，返回码 0x" + Integer.toHexString(rc));
                 return;
@@ -441,7 +494,7 @@ public class RemoteController {
 
     // ---------- LiveView（三级流水线：拉帧 → 解码 → 均匀呈现） ----------
 
-    public boolean isLiveViewOn() { return lvOn; }
+    public boolean isLiveViewOn() { return lvWanted; }
     public void setHistogramEnabled(boolean on) { histEnabled = on; }
     public int targetFps() { return FPS_TIERS[fpsTierIdx]; }
 
@@ -537,20 +590,29 @@ public class RemoteController {
         });
     }
 
-    public void startLiveView() {
-        if (lvOn) return;
+    public synchronized void startLiveView() {
+        if (lvWanted || shuttingDown) return;
         if (!featureAllowed(F_LIVEVIEW)) {
             ui.onStatus(featureLockedByProfile(F_LIVEVIEW)
                     ? "实时取景在当前机型未验证（诊断页可开实验开关尝试）" : "实时取景已降级禁用");
             return;
         }
+        lvWanted = true;
+        final long generation = ++lvGeneration;
+        ui.onLiveView(true, "等待相机首帧…");
         exec.execute(() -> {
+          try {
+            if (!isWanted(generation)) return;
             int rc = client.nikonStartLiveView();
             if (rc != PtpIpClient.RC_OK && rc != PtpIpClient.RC_DEVICE_BUSY) {
-                noteFailure(F_LIVEVIEW, "StartLiveView rc=0x" + Integer.toHexString(rc));
-                ui.onLiveView(false, "开启取景失败 rc=0x" + Integer.toHexString(rc));
+                if (isWanted(generation)) {
+                    lvWanted = false;
+                    ui.onLiveView(false, "相机未启动取景（0x" + Integer.toHexString(rc) + "），可点取景重试");
+                }
                 return;
             }
+            if (!isWanted(generation)) { if (client.isConnected()) client.nikonEndLiveView(); return; }
+            joinQuiet(pullThread, 500); joinQuiet(decodeThread, 300); joinQuiet(paceThread, 300);
             noteSuccess(F_LIVEVIEW);
             fpsTierIdx = 0;
             lvNote = null;
@@ -563,28 +625,46 @@ public class RemoteController {
             lastPullP95Ms = -1;
             lastDisplayFps = FPS_TIERS[0];
             lvOn = true;
-            ui.onLiveView(true, "取景已开启（目标：稳定 " + targetFps() + "fps）");
+
             Diag.op("LIVEVIEW", "流水线启动：拉帧/解码/呈现三线程，尺寸档=" + lvSizeLabel()
                     + "，帧率档=" + targetFps() + "fps（稳定>帧率>分辨率，守不住自动降档）");
-            pullThread = new Thread(this::pullLoop, "qingmu-lv-pull");
-            decodeThread = new Thread(this::decodeLoop, "qingmu-lv-decode");
-            paceThread = new Thread(this::paceLoop, "qingmu-lv-pace");
+            pullThread = new Thread(() -> pullLoop(generation), "qingmu-lv-pull");
+            decodeThread = new Thread(() -> decodeLoop(generation), "qingmu-lv-decode");
+            paceThread = new Thread(() -> paceLoop(generation), "qingmu-lv-pace");
             pullThread.setDaemon(true); decodeThread.setDaemon(true); paceThread.setDaemon(true);
             // v0.6.2：取景三线程同样装未捕获异常拦截（只记 [GUARD]），不许直达系统默认处理器杀进程
             java.util.function.Consumer<Thread> lvGuard = t -> t.setUncaughtExceptionHandler((th, ex) ->
                     Diag.op("GUARD", "取景线程 " + th.getName() + " 未捕获异常（已拦截，App 未退出）：" + ex));
             lvGuard.accept(pullThread); lvGuard.accept(decodeThread); lvGuard.accept(paceThread);
             pullThread.start(); decodeThread.start(); paceThread.start();
+          } catch (RuntimeException e) {
+              synchronized (this) {
+                  if (isWanted(generation)) {
+                      lvWanted = false;
+                      lvOn = false;
+                      ui.onLiveView(false, "无法开启监看，可重试");
+                  }
+              }
+              Diag.op("LIVEVIEW", "启动异常：" + e.getMessage());
+          }
         });
     }
 
-    public void stopLiveView() {
-        if (!lvOn) return;
+    private boolean isWanted(long generation) {
+        return lvWanted && generation == lvGeneration && !shuttingDown;
+    }
+
+    public synchronized void stopLiveView() {
+        if (!lvWanted && !lvOn) return;
+        lvWanted = false;
+        final long generation = ++lvGeneration;
+        final boolean wasActive = lvOn;
         lvOn = false;
+        if (shuttingDown) return;
         exec.execute(() -> {
             joinQuiet(pullThread, 500); joinQuiet(decodeThread, 300); joinQuiet(paceThread, 300);
-            int rc = client.nikonEndLiveView();
-            ui.onLiveView(false, "取景已关闭（EndLiveView rc=0x" + Integer.toHexString(rc) + "）");
+            if (wasActive && client.isConnected()) client.nikonEndLiveView();
+            if (generation == lvGeneration) ui.onLiveView(false, "实时监看已暂停");
         });
     }
 
@@ -594,10 +674,22 @@ public class RemoteController {
     }
 
     /** 拉帧线程：不管解码/呈现进度，以最快速度连续拉帧塞单槽缓冲（PTP 请求-响应串行，瓶颈在相机出帧+传输） */
-    private void pullLoop() {
+    private void pullLoop(long generation) {
         boolean headerLogged = false;
+        String reason = "实时监看已停止，可点取景重试";
+        long lastFrame = System.nanoTime();
         int notLvStreak = 0, busyStreak = 0, noJpegStreak = 0;
-        while (lvOn && client.isConnected()) {
+        while (lvOn && isWanted(generation) && client.isConnected()) {
+            if (System.nanoTime() - lastFrame > 8_000_000_000L) {
+                reason = "相机 8 秒未返回画面，请检查机身状态后重试";
+                break;
+            }
+            if (DownloadService.isRunning()) {
+                // The command socket is shared: do not flood it with preview pulls during import.
+                lastFrame = System.nanoTime();
+                sleepQuiet(100);
+                continue;
+            }
             long t0 = System.currentTimeMillis();
             PtpIpClient.LiveViewFrame f;
             try {
@@ -608,10 +700,10 @@ public class RemoteController {
                     // libgphoto2 同策略：相机自行退出 LV（如 D7000 长跑后）时自动重启取景
                     notLvStreak++;
                     Diag.op("LIVEVIEW", "相机已退出 LiveView（0xA00B），自动重启取景 第 " + notLvStreak + " 次");
-                    if (notLvStreak > 3) { noteFailure(F_LIVEVIEW, "反复 NotLiveView"); lvOn = false; break; }
+                    if (notLvStreak > 3) { reason = "机身退出取景，请检查相机模式后重试"; break; }
                     int src = client.nikonStartLiveView();
                     if (src != PtpIpClient.RC_OK && src != PtpIpClient.RC_DEVICE_BUSY) {
-                        noteFailure(F_LIVEVIEW, "重启取景 rc=0x" + Integer.toHexString(src)); lvOn = false; break;
+                        reason = "相机拒绝恢复取景（0x" + Integer.toHexString(src) + "）"; break;
                     }
                     continue;
                 }
@@ -624,14 +716,16 @@ public class RemoteController {
                 if (rc == -6) {
                     noJpegStreak++;
                     Diag.op("LIVEVIEW", "帧内无 JPEG（第 " + noJpegStreak + " 次）");
-                    if (noJpegStreak > 5) { noteFailure(F_LIVEVIEW, "帧格式异常（无 JPEG）"); lvOn = false; break; }
+                    if (noJpegStreak > 5) { reason = "相机未返回可解码的画面，请重试"; break; }
+                    sleepQuiet(100);
                     continue;
                 }
                 Diag.op("LIVEVIEW", "拉帧失败 rc=0x" + Integer.toHexString(rc) + "：" + e.getMessage());
-                noteFailure(F_LIVEVIEW, "拉帧 rc=0x" + Integer.toHexString(rc));
-                lvOn = false;
+                reason = "监看中断（0x" + Integer.toHexString(rc) + "），可重试";
                 break;
             }
+            if (!isWanted(generation)) break;
+            lastFrame = System.nanoTime();
             long rt = System.currentTimeMillis() - t0;
             busyStreak = 0; noJpegStreak = 0; notLvStreak = 0;
             if (!headerLogged) {
@@ -662,18 +756,27 @@ public class RemoteController {
                 pullRtWin5.add(rt);
                 if (pullRtWin5.size() > 1200) pullRtWin5.subList(0, 600).clear();
             }
+            sleepQuiet(Math.max(0L, 1000L / targetFps() - rt));
         }
-        Diag.op("LIVEVIEW", "拉帧线程退出（共拉 " + frameSeq + " 帧，覆盖丢弃 " + droppedRaw + " 帧）");
-        ui.onLiveView(false, "取景已停止");
+        synchronized (this) {
+            if (!isWanted(generation)) return;
+            lvWanted = false;
+            lvOn = false;
+            Diag.op("LIVEVIEW", reason + "；已收到 " + frameSeq + " 帧");
+            if (client.isConnected()) exec.execute(() -> {
+                if (!isWanted(generation) && lvGeneration == generation && client.isConnected()) client.nikonEndLiveView();
+            });
+            ui.onLiveView(false, reason);
+        }
     }
 
     /** 解码线程：只解最新帧，解完塞呈现槽（同样单槽覆盖）；直方图在此节流计算，不拖拉帧 */
-    private void decodeLoop() {
+    private void decodeLoop(long generation) {
         BitmapFactory.Options opt = new BitmapFactory.Options();
         opt.inPreferredConfig = Bitmap.Config.RGB_565; // 监看够用，解码耗时与内存约减半
         long lastSeq = 0;
         int histTick = 0;
-        while (lvOn) {
+        while (lvOn && isWanted(generation)) {
             RawFrame rf = rawSlot.get();
             if (rf == null || rf.seq == lastSeq) { sleepQuiet(2); continue; }
             lastSeq = rf.seq;
@@ -700,7 +803,7 @@ public class RemoteController {
      * 呈现线程（pacing）：按当前帧率档的固定间隔均匀出帧，到点只取最新已解码帧，
      * 不追赶、不积压——帧间隔均匀就是「稳」。同时跑自适应锁档评估与 5 秒诊断汇总。
      */
-    private void paceLoop() {
+    private void paceLoop(long generation) {
         long lastShown = 0;
         long lastShownAtMs = 0;
         long winStart = System.currentTimeMillis();
@@ -713,7 +816,7 @@ public class RemoteController {
         long nextTick = System.currentTimeMillis();
         long dropRawSeen = 0, dropDispSeen = 0;
         Diag.op("LIVEVIEW", "呈现线程开始（pacing 间隔 " + (1000 / targetFps()) + "ms，目标稳定 " + targetFps() + "fps）");
-        while (lvOn) {
+        while (lvOn && isWanted(generation)) {
             long interval = 1000 / targetFps();
             nextTick += interval;
             long wait = nextTick - System.currentTimeMillis();
@@ -1183,7 +1286,7 @@ public class RemoteController {
      * 「机身转盘变挡到底发不发事件」留证据。AF/拍摄在飞时整轮跳过，不与命令抢通道。
      */
     public void pollQuickProps() {
-        if (isCommandBusy() || !client.isConnected()) return;
+        if (isCommandBusy() || DownloadService.isRunning() || !client.isConnected()) return;
         exec.execute(() -> {
             if (isCommandBusy()) return;
             for (int code : QUICK_PROPS) {
@@ -1295,7 +1398,10 @@ public class RemoteController {
         Diag.op("REMOTE", "自动回传 " + oi.filename + " → " + (handled ? "已接管（入队或已下载）" : "处理方跳过"));
     }
 
-    public void shutdown() {
+    public synchronized void shutdown() {
+        shuttingDown = true;
+        lvWanted = false;
+        lvGeneration++;
         lvOn = false;
         if (recording) {
             try { client.nikonEndMovieRec(); } catch (Exception ignore) {}

@@ -7,3 +7,5 @@ build-manual/*.log
 build-manual/sources.txt
 *.apk
 *.apk.idsig
+
+build-manual/rebuild/

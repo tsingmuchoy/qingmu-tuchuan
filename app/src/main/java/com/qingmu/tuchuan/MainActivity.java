@@ -184,6 +184,11 @@ public class MainActivity extends Activity {
     private View shutterInner;
     private HudView hud;
     private TextView rcStatusTv, rcTopTitleTv, rcTopSubTv, rcTopParamsTv, rcLvStateTv;
+    private Button monitorShortcut, importShortcut;
+    private final Button[] exposureShortcuts = new Button[3];
+    private static final int[] EXPOSURE_SHORTCUTS = { PtpIpClient.PROP_F_NUMBER,
+            PtpIpClient.PROP_EXPOSURE_TIME, PtpIpClient.PROP_EXPOSURE_INDEX };
+    private static final String[] EXPOSURE_LABELS = { "光圈", "快门", "ISO" };
     // v0.5.1 真全屏：App 框架三件（标题行/连接胶囊/页签栏）与根布局的引用，进遥控页时整体隐藏
     private View chromeTitle, chromeTabs;
     private LinearLayout rootLayout;
@@ -269,6 +274,14 @@ public class MainActivity extends Activity {
         // v0.5 在线更新：启动自动检查一次（延迟避开首帧；静默口径——失败只记 [UPDATE] 诊断不打扰）
         new Handler(Looper.getMainLooper()).postDelayed(() -> checkUpdate(false), 1500);
         DownloadService.listener = new DownloadService.Listener() {
+            @Override public void onCameraReconnected(DownloadService.Job job) {
+                runOnUiThread(() -> {
+                    if (AppState.get().client != job.client || !job.client.isConnected()) return;
+                    setCapsule(true, "相机已重连");
+                    setStatus("相机已重连，继续下载", Ui.OK);
+                    refreshRemoteEnabled();
+                });
+            }
             @Override public void onJobStart(int index, int total, DownloadService.Job job) {
                 runOnUiThread(() -> {
                     if (index == 1) dlFailDetails.clear(); // 新一轮队列，明细重新收集
@@ -284,7 +297,7 @@ public class MainActivity extends Activity {
             }
             @Override public void onJobDone(DownloadService.Job job, boolean ok, String error) {
                 runOnUiThread(() -> {
-                    markDownloaded(job.filename, ok);
+                    markDownloaded(job, ok && error == null);
                     if (!ok) {
                         dlFailDetails.add(job.filename + "：" + error);
                         Toast.makeText(MainActivity.this, job.filename + " 失败：" + error, Toast.LENGTH_LONG).show();
@@ -526,9 +539,9 @@ public class MainActivity extends Activity {
             if (rcOverlay != null) rcOverlay.setVisibility(View.GONE);
         }
         // 相机式体验：进遥控页即开取景（门控不允许时中枢自己回状态文案，不硬闯）
-        if (idx == 2 && remote != null && AppState.get().sessionReady()
-                && !remote.isLiveViewOn() && remote.featureAllowed(RemoteController.F_LIVEVIEW)) {
-            remote.startLiveView();
+        if (idx == 2 && remote != null && AppState.get().sessionReady()) {
+            if (!remote.isLiveViewOn() && remote.featureAllowed(RemoteController.F_LIVEVIEW)) remote.startLiveView();
+            remote.loadQuickProps();
         }
         if (idx == 0) refreshRecentWorks();
         if (idx == 1) updatePhotosEmptyState();
@@ -641,6 +654,28 @@ public class MainActivity extends Activity {
 
         statusTv = txt("状态：未连接", 13, Ui.TEXT_DIM, false);
         col.addView(statusTv, wrapMargin(10));
+        LinearLayout next = new LinearLayout(this);
+        importShortcut = btn("导入原片", R.drawable.ic_download, true);
+        monitorShortcut = btn("打开监看", R.drawable.ic_camera, false);
+        next.addView(importShortcut, new LinearLayout.LayoutParams(0, dp(48), 1));
+        LinearLayout.LayoutParams mon = new LinearLayout.LayoutParams(0, dp(48), 1);
+        mon.leftMargin = dp(8);
+        next.addView(monitorShortcut, mon);
+        importShortcut.setEnabled(false);
+        monitorShortcut.setEnabled(false);
+        importShortcut.setOnClickListener(v -> guarded("导入原片", this::loadPhotos));
+        monitorShortcut.setOnClickListener(v -> showPage(2));
+        col.addView(next, wrapMargin(8));
+        Button manualWifi = smallGhostBtn("已在系统 Wi-Fi 连上相机热点");
+        manualWifi.setOnClickListener(v -> guarded("使用已连接的热点", () -> {
+            Network wifi = AppState.get().wifi.findWifiNetwork(PtpIpClient.DEFAULT_HOST);
+            if (wifi == null) {
+                setStatus("没找到可直达相机的 Wi-Fi，请先在系统设置连上相机热点", Ui.ERR);
+                return;
+            }
+            bg.execute(() -> doPtpConnect(wifi, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT));
+        }));
+        col.addView(manualWifi, wrapMargin(8));
 
         // 设备信息卡
         LinearLayout devCard = card();
@@ -993,6 +1028,10 @@ public class MainActivity extends Activity {
 
     /** 格式化两段确认：①普通确认卡讲清后果 → ②长按 2 秒确认卡 → 才真正发 FormatStore */
     private void onFormatClicked() {
+        if (getPackageName().endsWith(".rebuild")) {
+            Toast.makeText(this, "预览版不会格式化相机存储卡", Toast.LENGTH_SHORT).show();
+            return;
+        }
         AppState st = AppState.get();
         if (!st.sessionReady() || st.storageId == 0) {
             Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show();
@@ -1164,14 +1203,20 @@ public class MainActivity extends Activity {
         selInfoTv.setSingleLine(true);
         selInfoTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         toolRow1.addView(selInfoTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button allBtn = smallGhostBtn("全选");
+        Button allBtn = smallGhostBtn("全选当前");
         Button noneBtn = smallGhostBtn("清空");
         toolRow1.addView(allBtn);
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         nlp.setMargins(dp(6), 0, 0, 0);
         toolRow1.addView(noneBtn, nlp);
-        allBtn.setOnClickListener(v -> { for (PhotoItem p : AppState.get().photos) p.selected = true; updateSelInfo(); adapter.notifyDataSetChanged(); });
+        allBtn.setOnClickListener(v -> {
+            GallerySelection.selectVisible(AppState.get().photos, this::photoVisible);
+            updateSelInfo();
+            adapter.notifyDataSetChanged();
+            if (selectedFiles().isEmpty())
+                Toast.makeText(this, "当前没有可选文件，待读取识别完成后再试", Toast.LENGTH_SHORT).show();
+        });
         noneBtn.setOnClickListener(v -> { for (PhotoItem p : AppState.get().photos) p.selected = false; updateSelInfo(); adapter.notifyDataSetChanged(); });
         toolBar.addView(toolRow1);
         LinearLayout toolRow2 = new LinearLayout(this);
@@ -1249,7 +1294,7 @@ public class MainActivity extends Activity {
                 if (position < 0 || position >= displayRows.size()) return;
                 GalleryRow row = displayRows.get(position);
                 boolean target = row.selectedCount() < row.files().size();
-                for (PhotoItem p : row.files()) if (!p.infoFailed && !p.infoPending) p.selected = target;
+                for (PhotoItem p : row.files()) if (GallerySelection.actionable(p)) p.selected = target;
                 updateSelInfo();
                 adapter.notifyDataSetChanged();
             });
@@ -1351,7 +1396,10 @@ public class MainActivity extends Activity {
 
     /** 远控中枢的自动回传接管方：在其 exec 线程被调用，只做去重判定 + 非阻塞入队 */
     private final RemoteController.AutoTransferHandler autoTransferHandler = (handle, oi) -> {
-        if (DownloadRecord.isDownloaded(oi.filename)) {
+        AppState autoState = AppState.get();
+        PtpIpClient sourceClient = autoState.client;
+        String sourceStorage = autoState.storageIdentity;
+        if (DownloadRecord.isVerified(sourceClient, sourceStorage, handle, oi)) {
             Diag.op("AUTO", oi.filename + " 已在已下载记录中，自动回传跳过（去重）");
             return true;
         }
@@ -1361,7 +1409,7 @@ public class MainActivity extends Activity {
         }
         try {
             DownloadService.enqueue(MainActivity.this,
-                    Collections.singletonList(new DownloadService.Job(handle, oi.filename, oi.size)));
+                    Collections.singletonList(new DownloadService.Job(sourceClient, handle, oi, sourceStorage)));
             Diag.op("AUTO", "自动回传入队：" + oi.filename + "（" + PhotoItem.fmtSize(oi.size) + "）");
             runOnUiThread(() -> Toast.makeText(MainActivity.this, "自动回传：" + oi.filename, Toast.LENGTH_SHORT).show());
         } catch (Exception e) {
@@ -1420,6 +1468,7 @@ public class MainActivity extends Activity {
 
     /** 按当前筛选重建展示行：同基名 NEF+JPG 折叠成一条配对行（双成员都可见才成对） */
     private void rebuildDisplay() {
+        GallerySelection.prune(AppState.get().photos, this::photoVisible);
         displayRows.clear();
         java.util.Map<String, GalleryRow> pairMap = new java.util.HashMap<>();
         for (PhotoItem p : AppState.get().photos) {
@@ -1535,6 +1584,7 @@ public class MainActivity extends Activity {
 
     private void applyPairSelection(GalleryRow row, boolean jpgSel, boolean nefSel) {
         for (PhotoItem p : row.files()) {
+            if (!GallerySelection.actionable(p) || !photoVisible(p)) continue;
             if (p.kind() == PhotoItem.Kind.JPG) p.selected = jpgSel;
             else if (p.kind() == PhotoItem.Kind.NEF) p.selected = nefSel;
         }
@@ -1573,12 +1623,14 @@ public class MainActivity extends Activity {
     // ---------- v0.3 删除照片 ----------
 
     private List<PhotoItem> selectedFiles() {
-        List<PhotoItem> r = new ArrayList<>();
-        for (PhotoItem p : AppState.get().photos) if (p.selected) r.add(p);
-        return r;
+        return GallerySelection.selected(AppState.get().photos, this::photoVisible);
     }
 
     private void onDeleteClicked() {
+        if (getPackageName().endsWith(".rebuild")) {
+            Toast.makeText(this, "预览版不会删除相机卡上的原文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final List<PhotoItem> targets = selectedFiles();
         if (targets.isEmpty()) {
             Toast.makeText(this, "先勾选要删除的照片（配对照片点开可选删哪个）", Toast.LENGTH_SHORT).show();
@@ -1597,23 +1649,43 @@ public class MainActivity extends Activity {
         }
         if (targets.size() > show) body.append("· ……等共 ").append(targets.size()).append(" 个\n");
         body.append("\n删的是相机卡上的原文件，删除后不可恢复！已下载到手机相册的副本不受影响。");
+        final PtpIpClient confirmedClient = AppState.get().client;
+        final int confirmedGeneration = infoGen;
         phConfirm.show("删除相机照片？", body.toString(), "删除 " + targets.size() + " 个", true,
-                () -> doDelete(targets));
+                () -> doDelete(targets, confirmedClient, confirmedGeneration));
     }
 
     /** 逐张 DeleteObject：成功从列表与已下载记录移除；失败逐张记诊断并在结果里点名 */
-    private void doDelete(final List<PhotoItem> targets) {
+    private void doDelete(final List<PhotoItem> targets, final PtpIpClient client, final int generation) {
         Diag.op("DELETE", "批量删除开始：" + targets.size() + " 个文件");
         bg.execute(() -> {
-            PtpIpClient client = AppState.get().client;
-            if (client == null || !client.isConnected()) {
-                runOnUiThread(() -> Toast.makeText(this, "相机未连接，删除未执行", Toast.LENGTH_LONG).show());
+            AppState state = AppState.get();
+            if (client == null || client != state.client || !client.isConnected() || generation != infoGen) {
+                cancelDeleteForChangedPhotos();
+                return;
+            }
+            // Validate every target before issuing any destructive command, including cached entries.
+            try {
+                for (PhotoItem p : targets) {
+                    if (!state.photos.contains(p)
+                            || !GallerySelection.matchesCamera(p, client.getObjectInfo(p.handle))) {
+                        cancelDeleteForChangedPhotos();
+                        return;
+                    }
+                }
+            } catch (Exception e) {
+                Diag.op("DELETE", "删除前核对失败：" + e.getMessage());
+                cancelDeleteForChangedPhotos();
                 return;
             }
             int ok = 0;
             List<String> fails = new ArrayList<>();
             for (PhotoItem p : targets) {
-                int rc = client.deleteObject(p.handle, p.info != null ? p.info.format : 0);
+                if (client != state.client || !client.isConnected() || generation != infoGen) {
+                    fails.add(p.filename() + "（连接或列表已变化，剩余操作已停止）");
+                    break;
+                }
+                int rc = client.deleteObject(p.handle, p.info.format);
                 if (rc == PtpIpClient.RC_OK) {
                     ok++;
                     AppState.get().photos.remove(p);
@@ -1634,6 +1706,12 @@ public class MainActivity extends Activity {
             });
             Diag.op("DELETE", "批量删除结束：成功 " + ok + "，失败 " + fails.size());
         });
+    }
+
+    private void cancelDeleteForChangedPhotos() {
+        runOnUiThread(() -> Toast.makeText(this,
+                "相机连接或文件信息未能核对，未删除任何文件。请重新读取照片后再选择。",
+                Toast.LENGTH_LONG).show());
     }
 
     // ---------- v0.4 出片入口 ----------
@@ -1916,6 +1994,7 @@ public class MainActivity extends Activity {
         rcPanelOpen = open;
         if (rcPanel == null) return;
         if (open) {
+            if (remote != null) remote.loadQuickProps();
             renderPropsPanel();
             rcPanel.setVisibility(View.VISIBLE);
             rcPanel.post(() -> {
@@ -2035,7 +2114,30 @@ public class MainActivity extends Activity {
         topBar.addView(rcTopSubTv, tslp);
         rcTopParamsTv = txt("参数 —", 11, Ui.TEXT, true);
         rcTopParamsTv.setGravity(Gravity.END);
+        rcTopParamsTv.setContentDescription("打开相机参数");
+        rcTopParamsTv.setOnClickListener(v -> setPanelOpen(!rcPanelOpen));
         topBar.addView(rcTopParamsTv);
+        LinearLayout direct = new LinearLayout(this);
+        direct.setGravity(Gravity.END);
+        for (int i = 0; i < exposureShortcuts.length; i++) {
+            final int index = i;
+            Button control = smallGhostBtn(EXPOSURE_LABELS[i] + " —");
+            exposureShortcuts[i] = control;
+            control.setTextSize(11);
+            control.setMinHeight(dp(44));
+            control.setMinimumHeight(dp(44));
+            control.setOnClickListener(v -> {
+                RemoteController.PropItem item = findProp(EXPOSURE_SHORTCUTS[index]);
+                if (remote != null && item != null && item.canWrite()
+                        && remote.featureAllowed(RemoteController.F_PROPS_WRITE)) showPropPicker(item);
+                else setPanelOpen(true);
+            });
+            LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dl.leftMargin = dp(4);
+            direct.addView(control, dl);
+        }
+        topBar.addView(direct);
         rcLvStateTv = txt("取景未开启", 11, Ui.ACCENT, false);
         rcLvStateTv.setGravity(Gravity.END);
         LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(
@@ -2100,6 +2202,7 @@ public class MainActivity extends Activity {
         }));
         railFilterBtn.setOnClickListener(v -> guarded("监看滤镜", this::toggleLvFilterBar));
         railSizeBtn.setOnClickListener(v -> guarded("帧尺寸选择", this::showSizePicker));
+        railPropsBtn.setContentDescription("打开相机参数");
         railPropsBtn.setOnClickListener(v -> guarded("参数面板", () -> setPanelOpen(!rcPanelOpen)));
         setRailOn(railGridBtn, true);
         setRailOn(railHistBtn, true);
@@ -2255,7 +2358,10 @@ public class MainActivity extends Activity {
         panHead.addView(rcPanelSummaryTv, pslp);
         Button panRefresh = smallGhostBtn("刷新");
         panRefresh.setOnClickListener(v -> {
-            if (remote != null) remote.loadProps(AppState.get().storageId);
+            if (remote != null) {
+                remote.loadQuickProps();
+                remote.loadProps(AppState.get().storageId);
+            }
             else Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show();
         });
         panHead.addView(panRefresh);
@@ -2443,7 +2549,14 @@ public class MainActivity extends Activity {
             if (sb.length() > 0) sb.append(" · ");
             sb.append("AF区域 ").append(fm.currentText());
         }
-        rcTopParamsTv.setText(sb.length() > 0 ? sb.toString() : "参数 —");
+        rcTopParamsTv.setText(sb.length() > 0 ? sb.toString() : "相机参数");
+        for (int i = 0; i < exposureShortcuts.length; i++) {
+            if (exposureShortcuts[i] == null) continue;
+            RemoteController.PropItem item = findProp(EXPOSURE_SHORTCUTS[i]);
+            String label = EXPOSURE_LABELS[i] + " " + (item != null && item.available() ? item.currentText() : "—");
+            exposureShortcuts[i].setText(label);
+            exposureShortcuts[i].setEnabled(conn);
+        }
     }
 
     private void appendPropSeg(StringBuilder sb, RemoteController.PropItem it) {
@@ -2552,7 +2665,9 @@ public class MainActivity extends Activity {
         rcPanelBox.removeAllViews();
         boolean writeAllowed = remote != null && remote.featureAllowed(RemoteController.F_PROPS_WRITE);
         if (propItems.isEmpty()) {
-            rcPanelBox.addView(txt("暂无属性数据：先连接相机，连接后会自动读取相机自报的全部属性。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
+            rcPanelBox.addView(txt(AppState.get().sessionReady()
+                    ? "正在读取常用参数。点「刷新」可读取相机支持的其他参数。"
+                    : "连接相机后可查看和调整机身允许的参数。", 12, Ui.TEXT_DIM, false), wrapMargin(6));
             return;
         }
         for (int g = 0; g < CamProps.GROUP_NAMES.length; g++) {
@@ -2691,12 +2806,16 @@ public class MainActivity extends Activity {
         rcOverlay.setVisibility(View.VISIBLE);
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean monitorFramePosted =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private final RemoteController.Ui remoteUi = new RemoteController.Ui() {
         @Override public void onProps(List<RemoteController.PropItem> items, String remainText, int battery) {
-            propItems = items;
-            if (remainText != null) rcRemainText = remainText;
-            if (battery >= 0) rcBattery = battery;
-            runOnUiThread(() -> renderPropsPanel());
+            runOnUiThread(() -> {
+                propItems = new ArrayList<>(items);
+                if (remainText != null) rcRemainText = remainText;
+                if (battery >= 0) rcBattery = battery;
+                renderPropsPanel();
+            });
         }
         @Override public void onPropUpdated(RemoteController.PropItem item, boolean ok, String msg) {
             runOnUiThread(() -> {
@@ -2705,8 +2824,10 @@ public class MainActivity extends Activity {
             });
         }
         @Override public void onFrame(Bitmap bmp, float fps) {
-            if (pages[2].getVisibility() != View.VISIBLE) return; // 不在遥控页不做 UI 工作
+            if (!monitorFramePosted.compareAndSet(false, true)) return;
             runOnUiThread(() -> {
+                monitorFramePosted.set(false);
+                if (currentPage != 2 || remote == null || !remote.isLiveViewOn() || isDestroyed()) return;
                 if (bmp.getWidth() != lvFrameW || bmp.getHeight() != lvFrameH) {
                     lvFrameW = bmp.getWidth(); lvFrameH = bmp.getHeight();
                     resetLvZoom(); // 帧尺寸/比例变了（如切了尺寸档），旧放大变换不再对位，重置回 1×
@@ -2746,8 +2867,10 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 setRailOn(railLvBtn, on);
                 if (!on) resetLvZoom();
-                lvHintTv.setVisibility(on ? View.GONE : View.VISIBLE);
-                if (!on) rcLvStateTv.setText("取景未开启");
+                lvImage.setImageDrawable(null);
+                lvHintTv.setText(msg);
+                lvHintTv.setVisibility(View.VISIBLE);
+                rcLvStateTv.setText(on ? "等待首帧" : "监看未开启");
                 rcStatusTv.setText(msg);
             });
         }
@@ -2905,6 +3028,10 @@ public class MainActivity extends Activity {
      * 手动检查才给反馈——失败一句「检查失败，请确认手机网络可用」，无新版报当前版本号。
      */
     private void checkUpdate(final boolean manual) {
+        if (getPackageName().endsWith(".rebuild")) {
+            if (manual) Toast.makeText(this, "独立预览版，不接收正式版更新", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (updateChecking) {
             if (manual) Toast.makeText(this, "正在检查中…", Toast.LENGTH_SHORT).show();
             return;
@@ -3053,6 +3180,8 @@ public class MainActivity extends Activity {
             capsuleIcon.setImageDrawable(icon(R.drawable.ic_wifi, on ? Ui.ACCENT : Ui.TEXT_DIM));
             capsuleText.setText(text);
             capsuleText.setTextColor(on ? Ui.TEXT : Ui.TEXT_DIM);
+            if (importShortcut != null) importShortcut.setEnabled(on);
+            if (monitorShortcut != null) monitorShortcut.setEnabled(on);
         });
     }
 
@@ -3065,15 +3194,14 @@ public class MainActivity extends Activity {
                 .putString("host", host).putString("port", portS)
                 .putBoolean("wu", wuCheck.isChecked()).putBoolean("sta", staMode).apply();
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            List<String> need = new ArrayList<>();
-            if (checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.NEARBY_WIFI_DEVICES);
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.POST_NOTIFICATIONS);
-            if (!need.isEmpty()) {
-                requestPermissions(need.toArray(new String[0]), 1001);
-                Toast.makeText(this, "授权后再点一次连接", Toast.LENGTH_SHORT).show();
+        if (!staMode && Build.VERSION.SDK_INT >= 29) {
+            String wifiPermission = Build.VERSION.SDK_INT >= 33
+                    ? Manifest.permission.NEARBY_WIFI_DEVICES : Manifest.permission.ACCESS_FINE_LOCATION;
+            if (checkSelfPermission(wifiPermission) != PackageManager.PERMISSION_GRANTED) {
+                String[] permissions = Build.VERSION.SDK_INT >= 33 ? new String[]{wifiPermission}
+                        : new String[]{Manifest.permission.ACCESS_COARSE_LOCATION, wifiPermission};
+                requestPermissions(permissions, 1001);
+                Toast.makeText(this, "授权连接相机热点后，再点一次连接", Toast.LENGTH_SHORT).show();
                 return;
             }
         }
@@ -3093,7 +3221,10 @@ public class MainActivity extends Activity {
             setStatus("正在请求连接相机热点…（系统弹窗请确认）", Ui.TEXT_DIM);
             AppState.get().wifi.connect(ssid, pass, new CameraWifi.Callback() {
                 @Override public void onAvailable(Network network) {
-                    bg.execute(() -> doPtpConnect(network, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT));
+                    bg.execute(() -> {
+                        if (network.equals(AppState.get().wifi.getNetwork()))
+                            doPtpConnect(network, PtpIpClient.DEFAULT_HOST, PtpIpClient.DEFAULT_PORT);
+                    });
                 }
                 @Override public void onLost() {
                     setCapsule(false, "未连接（热点丢失）");
@@ -3126,18 +3257,22 @@ public class MainActivity extends Activity {
                 Diag.op("PTPIP", "连接模式=AP（相机热点）：Socket 经相机热点 Network 创建，目标 " + host + ":" + port);
             }
             if (st.client != null) { try { st.client.disconnect(); } catch (Exception ignore) {} }
+            synchronized (infoQueue) { infoGen++; infoQueue.clear(); }
+            st.resetSession();
+            runOnUiThread(() -> { rebuildDisplay(); updateSelInfo(); });
             PtpIpClient client = new PtpIpClient(initiatorGuid(), "QingmuTuchuan");
             st.client = client;
             st.network = network;
             client.setConnectionListener(reason -> {
+                if (st.client != client) return;
                 // v0.6.2：断线回调在 PTP 线程上执行——全程兜底；连接层出问题只许回连接页 + 中文提示，
                 // 禁止任何 finish 式退出（v0.6.1 起全仓无连接触发的 finish，此回调是唯一断线入口，一并加固）
                 try {
                     setCapsule(false, "连接已断开");
                     setStatus("连接断开：" + reason + "（下载中会自动重连）", Ui.ERR);
-                    teardownRemote();
                     runOnUiThread(() -> {
-                        if (currentPage == 2) showPage(0); // 全屏取景中掉线：退回连接页，不把人留在死页面
+                        if (st.client != client || client.isConnected()) return;
+                        if (currentPage == 2) showPage(0);
                         Toast.makeText(MainActivity.this, "连接已断开：" + reason, Toast.LENGTH_LONG).show();
                     });
                 } catch (Throwable t) {
@@ -3181,8 +3316,9 @@ public class MainActivity extends Activity {
                 remote.setAutoSinglePoint(prefs.getBoolean("af_auto_single", true)); // v0.5.1：面板复选框的持久化值
                 remote.setStorageId(st.storageId);
                 remote.setSupportedPropCodes(di.devicePropertiesSupported); // v0.5：相机自报属性全集 → 参数面板全量枚举
-                remote.queryLvSize();
-                remote.loadProps(st.storageId);
+                // Connect without waiting on a camera-wide parameter crawl. Entering Monitor reads key controls;
+                // the rest load on demand from its parameter drawer.
+
                 applyAutoSettings(); // 把自动回传设置（开关/范围）同步给新装配的中枢 + 刷新横幅
                 runOnUiThread(() -> {
                     rcStatusTv.setText("已连接 · " + model + "（进遥控页自动开启取景）");
@@ -3200,6 +3336,8 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Diag.op("PTPIP", "连接失败：" + e.getMessage());
             setStatus("连接失败：" + e.getMessage() + "（细节见诊断页）", Ui.ERR);
+            if (st.client != null) { st.client.disconnect(); st.client = null; }
+            st.resetSession();
             setCapsule(false, "未连接");
         }
     }
@@ -3301,7 +3439,7 @@ public class MainActivity extends Activity {
                     if (ce != null) {
                         item = new PhotoItem(h, InfoCache.toObjectInfo(ce));
                         item.infoFromCache = true;
-                        item.downloaded = DownloadRecord.isDownloaded(item.filename());
+                        item.downloaded = false; // legacy metadata is not enough to identify bytes previously saved
                         cacheHit++;
                         PhotoItem.Kind k = item.kind();
                         if (k == PhotoItem.Kind.JPG || k == PhotoItem.Kind.NEF || k == PhotoItem.Kind.MP4) cntImg++;
@@ -3453,8 +3591,6 @@ public class MainActivity extends Activity {
      * 返回更新后的 lastReconnectTryMs。
      */
     private long fetchOneInfo(AppState st, PtpIpClient client, PhotoItem item, long lastReconnectTryMs) {
-        client.setCmdSoTimeout(10000);
-        try {
             PtpIpClient.ObjectInfo oi = null;
             Exception fail = null;
             try {
@@ -3484,7 +3620,7 @@ public class MainActivity extends Activity {
                 } else {
                     item.info = oi;
                     item.infoFromCache = false;
-                    item.downloaded = DownloadRecord.isDownloaded(oi.filename);
+                    item.downloaded = DownloadRecord.isVerified(client, infoStorageKey, item.handle, oi);
                     infoFetchedOk++;
                 }
             } else {
@@ -3502,25 +3638,27 @@ public class MainActivity extends Activity {
             }
             item.infoPending = false;
             return lastReconnectTryMs;
-        } finally {
-            client.setCmdSoTimeout(30000);
-        }
     }
 
     private void updateSelInfo() {
         int n = 0; long bytes = 0;
-        for (PhotoItem p : AppState.get().photos) if (p.selected) { n++; bytes += p.size(); }
+        for (PhotoItem p : selectedFiles()) { n++; bytes += p.size(); }
         String s = "已选 " + n + " 个文件 · " + PhotoItem.fmtSize(bytes)
                 + "（共 " + AppState.get().photos.size() + " 张）";
         if (filterMode != FILTER_ALL) s += "｜显示 " + displayRows.size() + " 条";
         selInfoTv.setText(s);
-        if (delBtn != null) delBtn.setText(n > 0 ? "删除所选（" + n + "）" : "删除所选");
+        if (delBtn != null) {
+            delBtn.setText(n > 0 ? "删除所选（" + n + "）" : "删除所选");
+            if (getPackageName().endsWith(".rebuild")) delBtn.setVisibility(View.GONE);
+        }
     }
 
-    private void markDownloaded(String filename, boolean ok) {
-        if (!ok) return;
+    private void markDownloaded(DownloadService.Job job, boolean ok) {
+        if (!ok || AppState.get().client != job.client) return;
         for (PhotoItem p : AppState.get().photos) {
-            if (p.filename().equals(filename)) { p.downloaded = true; p.selected = false; }
+            if (p.handle == job.handle && GallerySelection.matchesCamera(p, job.expected)) {
+                p.downloaded = true; p.selected = false;
+            }
         }
         rebuildDisplay(); // 「未下载」筛选下刚下完的应即时消失，故走重建而非普通刷新
         updateSelInfo();
@@ -3528,17 +3666,10 @@ public class MainActivity extends Activity {
 
     private void onDownloadClicked() {
         List<DownloadService.Job> jobs = new ArrayList<>();
-        int skippedFailed = 0, skippedPending = 0;
+        AppState state = AppState.get();
+        if (state.client == null) { Toast.makeText(this, "先连接相机", Toast.LENGTH_SHORT).show(); return; }
         for (PhotoItem p : selectedFiles()) {
-            if (p.infoPending) { skippedPending++; continue; } // v0.6.2：骨架条目（双保险，正常已被勾选守卫挡住）
-            if (p.infoFailed) { skippedFailed++; continue; } // v0.6.1：占位条目不入队，给中文提示
-            jobs.add(new DownloadService.Job(p.handle, p.filename(), p.size(), p.infoFromCache));
-        }
-        if (skippedPending > 0) {
-            Toast.makeText(this, "有 " + skippedPending + " 张照片信息还在读取中，请稍候再下载", Toast.LENGTH_LONG).show();
-        }
-        if (skippedFailed > 0) {
-            Toast.makeText(this, "有 " + skippedFailed + " 张照片信息读取失败，已跳过（细节见诊断页）", Toast.LENGTH_LONG).show();
+            jobs.add(new DownloadService.Job(state.client, p.handle, p.info, state.storageIdentity));
         }
         if (jobs.isEmpty()) { Toast.makeText(this, "先勾选要下载的照片", Toast.LENGTH_SHORT).show(); return; }
         if (Build.VERSION.SDK_INT <= 28
@@ -3547,8 +3678,13 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "授权存储后再点一次下载", Toast.LENGTH_SHORT).show();
             return;
         }
-        DownloadService.enqueue(this, jobs);
-        Toast.makeText(this, "开始下载 " + jobs.size() + " 张（见通知栏进度）", Toast.LENGTH_SHORT).show();
+        try {
+            DownloadService.enqueue(this, jobs);
+            Toast.makeText(this, "已提交 " + jobs.size() + " 个文件，进度见下方", Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException e) {
+            dlFileTv.setText("下载未启动，请保持应用在前台后重试");
+            Diag.op("DL", "下载服务未启动：" + e.getClass().getSimpleName() + " " + e.getMessage());
+        }
     }
 
     // ================= 照片墙 Adapter（数据源为 displayRows：含 RAW+JPG 配对折叠行） =================
@@ -3670,8 +3806,8 @@ public class MainActivity extends Activity {
             // v0.6.3：待识别条目放行缩略图（只需句柄）——命令通道优先级为 缩略图 > 信息获取，
             //         先出图、名字随后由按需识别补上；识别失败的条目仍不发请求
             boolean thumbBlocked = thumbItem.infoFailed;
-            Bitmap bmp = thumbBlocked ? null : thumbCache.getMem(thumbItem.handle);
-            thumbIv.setTag(thumbItem.handle);
+            Bitmap bmp = thumbBlocked ? null : thumbCache.getMem(thumbItem);
+            thumbIv.setTag(thumbItem);
             if (thumbItem.infoFailed) {
                 chipTv.setText("信息读取失败");
                 chipTv.setTextColor(Ui.ERR);
@@ -3687,10 +3823,13 @@ public class MainActivity extends Activity {
                 thumbIv.setImageDrawable(icon(badgeResOf(thumbItem.kind()), Ui.TEXT_DIM));
                 if (!thumbBlocked) {
                     final ImageView target = thumbIv;
-                    thumbCache.load(AppState.get().client, thumbItem.handle, AppState.get().profile,
-                            (handle, bitmap) -> runOnUiThread(() -> {
-                                Object tag = target.getTag();
-                                if (tag instanceof Integer && (Integer) tag == handle) {
+                    AppState state = AppState.get();
+                    final PtpIpClient client = state.client;
+                    final int generation = infoGen;
+                    thumbCache.load(client, thumbItem, state.storageIdentity, state.profile,
+                            (loaded, bitmap) -> runOnUiThread(() -> {
+                                if (!isDestroyed() && state.client == client && infoGen == generation
+                                        && target.getTag() == loaded && !loaded.infoFailed) {
                                     target.setScaleType(ImageView.ScaleType.CENTER_CROP);
                                     target.setImageBitmap(bitmap);
                                 }

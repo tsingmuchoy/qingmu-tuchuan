@@ -32,6 +32,7 @@ public final class DownloadRecord {
         public int handle;
         public long size;
         public long ts;
+        public String transferKey;
     }
 
     private static final Map<String, Entry> MAP = new HashMap<>();
@@ -58,6 +59,7 @@ public final class DownloadRecord {
                     try { e.handle = Integer.parseInt(p[1], 16); } catch (Exception ignore) { e.handle = 0; }
                     try { e.size = Long.parseLong(p[2]); } catch (Exception ignore) { e.size = 0; }
                     try { e.ts = Long.parseLong(p[3]); } catch (Exception ignore) { e.ts = 0; }
+                    if (p.length >= 5) e.transferKey = p[4];
                     MAP.put(e.name, e);
                 }
             } catch (Exception e) {
@@ -93,11 +95,24 @@ public final class DownloadRecord {
         return filename != null && MAP.containsKey(filename);
     }
 
-    public static synchronized void add(Context ctx, String filename, int handle, long size) {
+    public static synchronized boolean isVerified(PtpIpClient client, String storage, int handle,
+                                                   PtpIpClient.ObjectInfo info) {
+        if (client == null || info == null) return false;
+        Entry e = MAP.get(info.filename);
+        if (e == null || e.transferKey == null) return false;
+        try {
+            return e.transferKey.equals(TransferFiles.key(client.getCameraGuidHex(), storage, handle, info,
+                    client.localTransferIdentity()));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    public static synchronized void add(Context ctx, String filename, int handle, long size, String transferKey) {
         init(ctx);
         if (filename == null || filename.isEmpty()) return;
         Entry e = new Entry();
-        e.name = filename; e.handle = handle; e.size = size; e.ts = System.currentTimeMillis();
+        e.name = filename; e.handle = handle; e.size = size; e.ts = System.currentTimeMillis(); e.transferKey = transferKey;
         MAP.put(filename, e);
         persist();
         Diag.op("RECORD", "登记已下载：" + filename + "（共 " + MAP.size() + " 条，文件 " + storeBytes() + " B）");
@@ -147,7 +162,8 @@ public final class DownloadRecord {
                 sb.append(e.name).append('\t')
                         .append(Integer.toHexString(e.handle)).append('\t')
                         .append(e.size).append('\t')
-                        .append(e.ts).append('\n');
+                        .append(e.ts).append('\t')
+                        .append(e.transferKey != null ? e.transferKey : "").append('\n');
             }
             fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
             fos.flush();

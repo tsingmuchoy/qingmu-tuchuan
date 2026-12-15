@@ -53,6 +53,10 @@ public final class AlbumSaver {
 
     public static Uri saveToAlbum(Context ctx, File src, String displayName, String mime,
                                   String relPath, boolean unique, AfterWriteHook hook) throws Exception {
+        if (displayName == null || displayName.isEmpty() || displayName.equals(".") || displayName.equals("..")
+                || displayName.indexOf('/') >= 0 || displayName.indexOf((char) 92) >= 0
+                || displayName.chars().anyMatch(Character::isISOControl))
+            throw new java.io.IOException("相机文件名无效，未存入相册");
         if (Build.VERSION.SDK_INT >= 29) {
             return saveScoped(ctx, src, displayName, mime, relPath, hook);
         }
@@ -89,7 +93,8 @@ public final class AlbumSaver {
             }
             v.clear();
             v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            ctx.getContentResolver().update(uri, v, null, null);
+            if (ctx.getContentResolver().update(uri, v, null, null) != 1)
+                throw new java.io.IOException("系统未确认相册文件发布");
             return uri;
         } catch (Exception e) {
             // 失败删掉 pending 行，不留幽灵文件；原始异常完整进诊断后再上抛
@@ -107,10 +112,13 @@ public final class AlbumSaver {
                 Environment.DIRECTORY_PICTURES), sub);
         //noinspection ResultOfMethodCallIgnored
         destDir.mkdirs();
-        File dest = unique ? uniqueFile(destDir, displayName) : new File(destDir, displayName);
+        File dest = uniqueFile(destDir, displayName);
         try (InputStream in = new FileInputStream(src);
              OutputStream out = new FileOutputStream(dest)) {
             copy(in, out);
+        } catch (Exception e) {
+            dest.delete(); // destination was exclusively reserved for this copy
+            throw e;
         }
         if (hook != null) {
             try { hook.afterWrite(ctx, null, dest); }
@@ -131,15 +139,15 @@ public final class AlbumSaver {
         return uri != null ? uri : Uri.fromFile(dest);
     }
 
-    private static File uniqueFile(File dir, String name) {
-        File f = new File(dir, name);
-        if (!f.exists()) return f;
-        String base = name.replaceAll("(?i)\\.jpe?g$", "");
-        for (int i = 2; i < 1000; i++) {
-            File c = new File(dir, base + "_" + i + ".jpg");
-            if (!c.exists()) return c;
+    static File uniqueFile(File dir, String name) throws java.io.IOException {
+        int dot = name.lastIndexOf('.');
+        String root = dot > 0 ? name.substring(0, dot) : name;
+        String extension = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i <= 10000; i++) {
+            File candidate = new File(dir, i == 1 ? name : root + "_" + i + extension);
+            if (candidate.createNewFile()) return candidate;
         }
-        return f;
+        throw new java.io.IOException("相册同名文件过多");
     }
 
     private static void copy(InputStream in, OutputStream out) throws Exception {
