@@ -1,63 +1,24 @@
-name: Validate and publish Qingmu Tuchuan v0.7.2
+name: Publish validated Qingmu Tuchuan v0.7.2
 on:
   push:
     branches: [release/qm-v0.7.2]
     paths: [.github/workflows/qm-v072.yml]
 permissions:
-  contents: read
+  contents: write
+  actions: read
 concurrency:
   group: qingmu-v072
   cancel-in-progress: true
 jobs:
-  theme_smoke:
-    if: github.repository == 'tsingmuchoy/qingmu-tuchuan'
-    runs-on: ubuntu-latest
-    timeout-minutes: 16
-    strategy:
-      fail-fast: false
-      matrix:
-        api: [27, 33]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ec3b263afa331fb7d1dacd6f6325ef5409e4173b
-          persist-credentials: false
-      - name: Prepare Android SDK and emulator
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD^{tree})" = '5edebc527e5c5e99f75db52ec17edfd5c69cfd2f'
-          sudo install -m 0644 /dev/null /etc/udev/rules.d/99-kvm4all.rules
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$manager" ]; then manager="$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)"; fi
-          test -x "$manager"
-          "$manager" --sdk_root="$sdk" "platforms;android-36" "build-tools;37.0.0" > /tmp/qm-sdk.log 2>&1 || { cat /tmp/qm-sdk.log; exit 1; }
-          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
-      - name: Exercise actual theme menu without restarting process
-        uses: reactivecircus/android-emulator-runner@4c44018e59b437e86cdfc41da381398f93ed8808
-        with:
-          api-level: ${{ matrix.api }}
-          arch: x86_64
-          target: ${{ matrix.api == 27 && 'default' || 'google_apis' }}
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: bash tools/tests/android/theme-smoke.sh
   publish:
     if: github.repository == 'tsingmuchoy/qingmu-tuchuan'
-    needs: [theme_smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify tested tree and publish exact signed APK
+      - name: Check both Android results and publish exact signed APK
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -65,10 +26,17 @@ jobs:
           set -euo pipefail
           export GH_REPO="$GITHUB_REPOSITORY"
           tag=v0.7.2
-          target=ec3b263afa331fb7d1dacd6f6325ef5409e4173b
+          target=6ced5a5420a205e5ab3ccff077e5aeec94281266
+          tested=ec3b263afa331fb7d1dacd6f6325ef5409e4173b
           expected=0b904b725844c3f34288e9c9f99a1184e6d132316e4dd9b773e0f75bcac40932
           apk=.release/qingmu-tuchuan-v0.7.2.apk
-          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = '5edebc527e5c5e99f75db52ec17edfd5c69cfd2f'
+          test "$(gh api "repos/$GH_REPO/compare/$tested...$target" --jq '.files[].filename')" = tools/tests/android/theme-smoke.sh
+          for job in 152378614209 152378613784; do
+            gh run view --job "$job" --log > "/tmp/theme-$job.log"
+            grep -F 'PASS: live theme selection, paint resources, glass API path, selected tab and unsaved camera input.' "/tmp/theme-$job.log"
+            if grep -F 'FAIL:' "/tmp/theme-$job.log"; then exit 1; fi
+          done
+          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = 'fb5a9c248f7afecc880396976a4c790fd2152175'
           test "$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)" = '9d5a8129eeb2eb287750d0abfbcdc03bf0af9ec7'
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = v0.7.1
           if gh release view "$tag" --json id >/dev/null 2>&1; then exit 1; fi
