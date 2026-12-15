@@ -24,6 +24,6 @@ javac --release 8 -g:none -encoding UTF-8 -cp "$aj" -d "$tmp/classes" "$root/too
 "$bt/apksigner" sign --ks "$tmp/test.p12" --ks-pass pass:android --out "$tmp/test-signed.apk" "$tmp/test-aligned.apk"
 adb install "$tmp/qingmu-tuchuan-v0.7.2.apk"
 adb install "$tmp/test-signed.apk"
-adb shell am instrument -w com.qingmu.tuchuan.test/.ThemeSmoke | tee "$tmp/test-output.txt"
+adb shell am instrument -w -r com.qingmu.tuchuan.test/.ThemeSmoke | tee "$tmp/test-output.txt"
 grep -F 'PASS: live theme selection' "$tmp/test-output.txt"
 grep -F 'INSTRUMENTATION_CODE: -1' "$tmp/test-output.txt"
