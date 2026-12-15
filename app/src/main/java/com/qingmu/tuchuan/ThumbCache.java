@@ -46,11 +46,14 @@ public class ThumbCache {
         diskDir.mkdirs();
     }
 
+    // Called on the UI thread, as is load(). Let any in-flight socket transaction finish.
+    void close() { pool.shutdown(); }
+
     public Bitmap getMem(PhotoItem item) { return mem.get(item); }
 
     public void load(final PtpIpClient client, final PhotoItem item, final String storageIdentity,
                      final CameraProfile profile, final Callback cb) {
-        if (client == null) return;
+        if (client == null || pool.isShutdown()) return;
         final int handle = item.handle;
         final String key = diskKey(storageIdentity, item);
         final File f = key == null ? null : new File(diskDir, key + ".jpg");
