@@ -20,13 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 2be9f4564f1a7c55a3538df3e7ada4a28d3e4f4f
+          ref: bc75b32f39ea2a6cffa131baaff0af690e2e961a
           persist-credentials: false
       - name: Prepare Android SDK and emulator
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^{tree})" = 'ce22f980292cde9f63cadfa6caf1db109238ebd3'
+          test "$(git rev-parse HEAD^{tree})" = '6785a9e69d193fd38444f456a59976e610fa35ce'
           sudo install -m 0644 /dev/null /etc/udev/rules.d/99-kvm4all.rules
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -65,10 +65,10 @@ jobs:
           set -euo pipefail
           export GH_REPO="$GITHUB_REPOSITORY"
           tag=v0.7.3
-          target=2be9f4564f1a7c55a3538df3e7ada4a28d3e4f4f
+          target=bc75b32f39ea2a6cffa131baaff0af690e2e961a
           expected=8c34064684c554f3bff07a55fe3269dfa7b89b5d2f0de7f0d6ff07387e376543
           apk=.release/qingmu-tuchuan-v0.7.3.apk
-          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = 'ce22f980292cde9f63cadfa6caf1db109238ebd3'
+          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = '6785a9e69d193fd38444f456a59976e610fa35ce'
           test "$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)" = '6ced5a5420a205e5ab3ccff077e5aeec94281266'
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = v0.7.2
           if gh release view "$tag" --json id >/dev/null 2>&1; then exit 1; fi
