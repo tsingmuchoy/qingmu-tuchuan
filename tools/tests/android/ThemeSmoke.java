@@ -110,10 +110,15 @@ public final class ThemeSmoke extends Instrumentation {
         android.graphics.Paint stripes = new android.graphics.Paint();
         View under = new View(host) {
             @Override protected void onDraw(android.graphics.Canvas c) {
-                c.drawColor(0xff101820);
-                for (int x=-phase[0]-16;x<getWidth();x+=16) {
-                    stripes.setColor(0xff365553);
-                    c.drawRect(x,0,x+7,getHeight(),stripes);
+                // Checker edges cross both axes so top/bottom refraction is observable
+                // even at mdpi, where a vertical-only test chart misses that displacement.
+                c.drawColor(0xff5b1714);
+                stripes.setColor(0xff185b92);
+                for (int y=0;y<getHeight();y+=17) {
+                    for (int x=-phase[0]-16;x<getWidth();x+=16) {
+                        c.drawRect(x,y,x+7,y+6,stripes);
+                        c.drawRect(x+7,y+6,x+16,y+17,stripes);
+                    }
                 }
             }
         };
