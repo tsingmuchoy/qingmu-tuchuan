@@ -91,14 +91,94 @@ public final class ThemeSmoke extends Instrumentation {
                     check(ssid!=null && "not-saved-camera-settings".contentEquals(ssid.getText()),"unsaved camera input survives");
                     check(pid==Process.myPid(),"process not restarted");
                 });
+                if (index == 1 && Build.VERSION.SDK_INT >= 33) checkOptics(next);
                 last = next;
             }
-            result.putString("stream", "\nPASS: live theme selection, paint resources, glass API path, selected tab and unsaved camera input.\n");
+            result.putString("stream", "\nPASS: theme selection, glass API path, preserved UI state and API 33 live refraction checks.\n");
             resultCode = Activity.RESULT_OK;
         } catch (Throwable t) {
             result.putString("stream","\nFAIL: "+android.util.Log.getStackTraceString(t)+"\n");
         }
         finish(resultCode,result);
+    }
+
+    private void checkOptics(Activity host) {
+        AtomicReference<View> old = new AtomicReference<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        android.widget.FrameLayout fixture = new android.widget.FrameLayout(host);
+        final int[] phase = {0};
+        android.graphics.Paint stripes = new android.graphics.Paint();
+        View under = new View(host) {
+            @Override protected void onDraw(android.graphics.Canvas c) {
+                c.drawColor(0xff101820);
+                for (int x=-phase[0]-16;x<getWidth();x+=16) {
+                    stripes.setColor(0xff365553);
+                    c.drawRect(x,0,x+7,getHeight(),stripes);
+                }
+            }
+        };
+        View pane = new View(host);
+        runOnMainSync(() -> {
+            ViewGroup content=(ViewGroup)host.findViewById(android.R.id.content);
+            old.set(content.getChildAt(0));
+            fixture.setBackgroundColor(0xff101820);
+            fixture.addView(under,new android.widget.FrameLayout.LayoutParams(-1,-1));
+            android.widget.FrameLayout.LayoutParams lp=new android.widget.FrameLayout.LayoutParams(222,122);
+            lp.leftMargin=29; lp.topMargin=80;
+            fixture.addView(pane,lp);
+            host.setContentView(fixture);
+        });
+        int[] at=new int[2];
+        waitForIdleSync(); SystemClock.sleep(300);
+        runOnMainSync(() -> pane.getLocationInWindow(at));
+        android.graphics.Bitmap flat=screenshot();
+        runOnMainSync(() -> {
+            try {
+                Class<?> glass=Class.forName("com.qingmu.tuchuan.GlassVisuals");
+                java.lang.reflect.Method live=glass.getDeclaredMethod("livePanel", View.class,View.class,float.class,float.class);
+                live.setAccessible(true);
+                check(Boolean.TRUE.equals(live.invoke(null,pane,16f,0f)),"hardware glass attaches");
+            } catch (Throwable t) { error.set(t); }
+        });
+        if(error.get()!=null)throw new AssertionError("attach sampled glass",error.get());
+        android.graphics.Bitmap bent=screenshot();
+        try {
+            int edge=0, fringes=0, middle=0;
+            for(int x=14;x<205;x++){
+                for(int y=4;y<19;y++){
+                    int a=flat.getPixel(at[0]+x,at[1]+y), b=bent.getPixel(at[0]+x,at[1]+y);
+                    if(dist(a,b)>22) edge++;
+                    int shiftedG=android.graphics.Color.green(b)-android.graphics.Color.green(a);
+                    int shiftedR=android.graphics.Color.red(b)-android.graphics.Color.red(a);
+                    if(Math.abs(shiftedG-shiftedR)>12)fringes++;
+                }
+                if(dist(flat.getPixel(at[0]+x,at[1]+60),bent.getPixel(at[0]+x,at[1]+60))<26)middle++;
+            }
+            check(edge>75 && fringes>18 && middle>130,"edge bends with color separation while center stays readable");
+            runOnMainSync(() -> { phase[0]=5; under.invalidate(); pane.invalidate(); });
+            android.graphics.Bitmap shifted=screenshot();
+            int moved=0;
+            for(int x=14;x<205;x++) if(dist(shifted.getPixel(at[0]+x,at[1]+10),bent.getPixel(at[0]+x,at[1]+10))>24)moved++;
+            shifted.recycle();
+            check(moved>30,"moving real underlay changes the refracted pixels");
+        } finally {
+            flat.recycle(); bent.recycle();
+            runOnMainSync(() -> host.setContentView(old.get()));
+        }
+    }
+
+    private android.graphics.Bitmap screenshot() {
+        waitForIdleSync();
+        SystemClock.sleep(350);
+        android.graphics.Bitmap bmp=getUiAutomation().takeScreenshot();
+        check(bmp!=null,"hardware-rendered screenshot available");
+        return bmp;
+    }
+
+    private static int dist(int a,int b) {
+        return Math.abs(android.graphics.Color.red(a)-android.graphics.Color.red(b))
+                + Math.abs(android.graphics.Color.green(a)-android.graphics.Color.green(b))
+                + Math.abs(android.graphics.Color.blue(a)-android.graphics.Color.blue(b));
     }
 
     private Activity awaitActivity(Activity previous) {

@@ -91,6 +91,9 @@ public class MainActivity extends Activity {
 
     // 头部/页签
     private LinearLayout capsule;
+    private View chromeStatusHolder, photoGlassBar, monitorGlassTop, monitorGlassBottom;
+    private boolean liveStatusPill;
+    private long lastGlassCameraInvalidate;
     private ImageView capsuleIcon;
     private TextView capsuleText;
     private TextView[] tabBtns = new TextView[4];
@@ -546,7 +549,36 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ctlp.setMargins(dp(8), 0, 0, 0);
         capsule.addView(capsuleText, ctlp);
-        root.addView(capsule);
+        liveStatusPill = false;
+        if (glassTheme) {
+            FrameLayout stage = new FrameLayout(this);
+            View spectrum = new View(this);
+            spectrum.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            GlassVisuals.banner(spectrum);
+            final float r = dp(18);
+            stage.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override public void getOutline(View view, android.graphics.Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), r);
+                }
+            });
+            stage.setClipToOutline(true);
+            stage.addView(spectrum, new FrameLayout.LayoutParams(-1, -1));
+            FrameLayout.LayoutParams pill = new FrameLayout.LayoutParams(-1, dp(42), Gravity.CENTER);
+            pill.leftMargin = dp(14); pill.rightMargin = dp(14);
+            stage.addView(capsule, pill);
+            capsule.setPadding(dp(12), 0, dp(12), 0);
+            capsuleText.setSingleLine(true);
+            capsuleText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            if (android.os.Build.VERSION.SDK_INT < 33) capsule.setBackground(getDrawable(R.drawable.bg_panel_sheet));
+            liveStatusPill = GlassVisuals.livePanel(capsule, spectrum, 21, 0.34f);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(68));
+            slp.setMargins(dp(14), dp(10), dp(14), dp(6));
+            root.addView(stage, slp);
+            chromeStatusHolder = stage;
+        } else {
+            root.addView(capsule);
+            chromeStatusHolder = capsule;
+        }
 
         // 页签
         LinearLayout tabs = new LinearLayout(this);
@@ -720,7 +752,7 @@ public class MainActivity extends Activity {
      */
     private void setRemoteFullscreen(boolean fs) {
         if (chromeTitle != null) chromeTitle.setVisibility(fs ? View.GONE : View.VISIBLE);
-        if (capsule != null) capsule.setVisibility(fs ? View.GONE : View.VISIBLE);
+        if (chromeStatusHolder != null) chromeStatusHolder.setVisibility(fs ? View.GONE : View.VISIBLE);
         if (chromeTabs != null) chromeTabs.setVisibility(fs ? View.GONE : View.VISIBLE);
         if (rootLayout != null) rootLayout.setPadding(0, fs ? 0 : dp(12), 0, 0);
         View decor = getWindow().getDecorView();
@@ -1444,6 +1476,7 @@ public class MainActivity extends Activity {
         grid.setVerticalSpacing(dp(2));
         // v0.5：全幅铺满——左右贴边、间距压到 2dp；底部留白给悬浮操作栏让位（滚动到底最后一行不被遮）
         grid.setPadding(dp(2), dp(4), dp(2), dp(128));
+        if (glassTheme) grid.setClipToPadding(false); // photos continue under the optical download shelf
         adapter = new PhotoAdapter();
         grid.setAdapter(adapter);
         grid.setOnItemClickListener((parent, view, position, id) -> guarded("选择照片", () -> {
@@ -1481,6 +1514,7 @@ public class MainActivity extends Activity {
             @Override public void onScrollStateChanged(AbsListView view, int scrollState) {}
             @Override public void onScroll(AbsListView view, int firstVisibleItem, int visibleItemCount, int totalItemCount) {
                 enqueueInfoAround(firstVisibleItem, visibleItemCount, totalItemCount);
+                invalidatePhotoGlass();
             }
         });
         col.addView(grid, new LinearLayout.LayoutParams(
@@ -1490,7 +1524,11 @@ public class MainActivity extends Activity {
         LinearLayout floatBar = new LinearLayout(this);
         floatBar.setOrientation(LinearLayout.VERTICAL);
         floatBar.setBackground(getDrawable(R.drawable.bg_card));
-        if (glassTheme) GlassVisuals.panel(floatBar, rootLayout, 14);
+        photoGlassBar = null;
+        if (glassTheme) {
+            GlassVisuals.panel(floatBar, rootLayout, 18);
+            if (GlassVisuals.livePanel(floatBar, grid, 18, 0.59f)) photoGlassBar = floatBar;
+        }
         floatBar.setPadding(dp(12), dp(8), dp(12), dp(10));
         dlFileTv = txt("未开始下载", 11, ui.TEXT_DIM, false);
         dlFileTv.setSingleLine(true);
@@ -1649,6 +1687,19 @@ public class MainActivity extends Activity {
     }
 
     /** 按当前筛选重建展示行：同基名 NEF+JPG 折叠成一条配对行（双成员都可见才成对） */
+    private void invalidatePhotoGlass() {
+        if (photoGlassBar != null && photoGlassBar.isShown()) photoGlassBar.postInvalidateOnAnimation();
+    }
+
+    private void invalidateMonitorGlass(boolean force) {
+        if (monitorGlassTop == null && monitorGlassBottom == null) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (!force && now - lastGlassCameraInvalidate < 45L) return;
+        lastGlassCameraInvalidate = now;
+        if (monitorGlassTop != null && monitorGlassTop.isShown()) monitorGlassTop.postInvalidateOnAnimation();
+        if (monitorGlassBottom != null && monitorGlassBottom.isShown()) monitorGlassBottom.postInvalidateOnAnimation();
+    }
+
     private void rebuildDisplay() {
         GallerySelection.prune(AppState.get().photos, this::photoVisible);
         displayRows.clear();
@@ -1675,6 +1726,7 @@ public class MainActivity extends Activity {
         }
         if (adapter != null) adapter.notifyDataSetChanged();
         updatePhotosEmptyState();
+        invalidatePhotoGlass();
     }
 
     /** v0.4.1：照片页空状态——无任何行时显示引导（连线后能下什么）+ 出片直达，有行则收起 */
@@ -2152,6 +2204,7 @@ public class MainActivity extends Activity {
         lvImage.setScaleY(hud.getZoomScale());
         lvImage.setTranslationX(hud.getZoomTx());
         lvImage.setTranslationY(hud.getZoomTy());
+        invalidateMonitorGlass(true);
     }
 
     /** 以某个屏幕点为锚放大/缩小：锚点下的帧内容保持不动（捏合与双击共用） */
@@ -2280,6 +2333,7 @@ public class MainActivity extends Activity {
         LinearLayout topBar = new LinearLayout(this);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(0xB3000000);
+        monitorGlassTop = glassTheme && GlassVisuals.livePanel(topBar, lvImage, 16, 0.57f) ? topBar : null;
         topBar.setPadding(dp(8), dp(6), dp(10), dp(6));
         topBar.setClickable(true); // 吞掉落在浮层上的点按，防穿透到舞台触发对焦
         FrameLayout.LayoutParams tblp = new FrameLayout.LayoutParams(
@@ -2419,6 +2473,7 @@ public class MainActivity extends Activity {
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
         bottomBar.setBackgroundColor(0xB3000000);
+        monitorGlassBottom = glassTheme && GlassVisuals.livePanel(bottomBar, lvImage, 17, 0.49f) ? bottomBar : null;
         bottomBar.setPadding(dp(16), dp(10), dp(16), dp(12));
         bottomWrap.addView(bottomBar);
         lastShotIv = new ImageView(this);
@@ -3025,6 +3080,7 @@ public class MainActivity extends Activity {
                     resetLvZoom(); // 帧尺寸/比例变了（如切了尺寸档），旧放大变换不再对位，重置回 1×
                 }
                 lvImage.setImageBitmap(bmp);
+                invalidateMonitorGlass(false);
                 hud.setFrameSize(bmp.getWidth(), bmp.getHeight());
                 if (lvHintTv.getVisibility() == View.VISIBLE) lvHintTv.setVisibility(View.GONE);
             });
@@ -3060,6 +3116,7 @@ public class MainActivity extends Activity {
                 setRailOn(railLvBtn, on);
                 if (!on) resetLvZoom();
                 lvImage.setImageDrawable(null);
+                invalidateMonitorGlass(true);
                 lvHintTv.setText(msg);
                 lvHintTv.setVisibility(View.VISIBLE);
                 rcLvStateTv.setText(on ? "等待首帧" : "监看未开启");
@@ -3368,7 +3425,10 @@ public class MainActivity extends Activity {
 
     private void setCapsule(boolean on, String text) {
         runOnUiThread(() -> {
-            capsule.setBackground(getDrawable(on ? R.drawable.bg_capsule_on : R.drawable.bg_capsule_off));
+            if (!glassTheme || !liveStatusPill) {
+                capsule.setBackground(getDrawable(glassTheme ? R.drawable.bg_panel_sheet
+                        : on ? R.drawable.bg_capsule_on : R.drawable.bg_capsule_off));
+            }
             capsuleIcon.setImageDrawable(icon(R.drawable.ic_wifi, on ? ui.ACCENT : ui.TEXT_DIM));
             capsuleText.setText(text);
             capsuleText.setTextColor(on ? ui.TEXT : ui.TEXT_DIM);
@@ -3602,6 +3662,7 @@ public class MainActivity extends Activity {
             setStatus("连接已断开；传输中的文件会尝试重连", ui.ERR);
             if (currentPage == 2) {
                 lvImage.setImageDrawable(null);
+                invalidateMonitorGlass(true);
                 lvHintTv.setText("相机已断开，从左上角返回重新连接");
                 lvHintTv.setVisibility(View.VISIBLE);
             }
@@ -4178,6 +4239,7 @@ public class MainActivity extends Activity {
                                         && target.getTag() == loaded && !loaded.infoFailed) {
                                     target.setScaleType(ImageView.ScaleType.CENTER_CROP);
                                     target.setImageBitmap(bitmap);
+                                    invalidatePhotoGlass();
                                 }
                             }));
                 }
