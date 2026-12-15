@@ -1,0 +1,41 @@
+name: Publish Qingmu Tuchuan v0.7.1
+on:
+  push:
+    branches: [release/qm-v0.7.1]
+    paths: [.github/workflows/qm-v071.yml]
+permissions:
+  contents: write
+concurrency:
+  group: qingmu-v071-official
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'tsingmuchoy/qingmu-tuchuan'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GH_REPO="$GITHUB_REPOSITORY"
+          tag=v0.7.1
+          target=9d5a8129eeb2eb287750d0abfbcdc03bf0af9ec7
+          apk=.release/qingmu-tuchuan-v0.7.1.apk
+          expected=8643e8de8094b72e6e31837179638dab6cf3419e921357bebd60bd31d17f2912
+          test "$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)" = "$target"
+          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = '869cac4bf8d98ee0cbcc99a1a0511426cafac934'
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = v0.7.0
+          if gh release view "$tag" --json id >/dev/null 2>&1; then exit 1; fi
+          printf '%s  %s\n' "$expected" "$apk" | sha256sum -c -
+          gh release create "$tag" --target "$target" --title '清木图传 v0.7.1' --notes-file .release/notes.md --draft "$apk"
+          temp=$(mktemp -d)
+          gh release download "$tag" --dir "$temp" --pattern 'qingmu-tuchuan-v0.7.1.apk'
+          printf '%s  %s\n' "$expected" "$temp/qingmu-tuchuan-v0.7.1.apk" | sha256sum -c -
+          gh release edit "$tag" --draft=false --latest
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$tag"
