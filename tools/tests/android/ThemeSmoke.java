@@ -137,7 +137,7 @@ public final class ThemeSmoke extends Instrumentation {
                 Class<?> glass=Class.forName("com.qingmu.tuchuan.GlassVisuals");
                 java.lang.reflect.Method live=glass.getDeclaredMethod("livePanel", View.class,View.class,float.class,float.class);
                 live.setAccessible(true);
-                check(Boolean.TRUE.equals(live.invoke(null,pane,16f,0f)),"hardware glass attaches");
+                check(Boolean.TRUE.equals(live.invoke(null,pane,under,16f,0f)),"hardware glass attaches");
             } catch (Throwable t) { error.set(t); }
         });
         if(error.get()!=null)throw new AssertionError("attach sampled glass",error.get());
@@ -154,7 +154,7 @@ public final class ThemeSmoke extends Instrumentation {
                 }
                 if(dist(flat.getPixel(at[0]+x,at[1]+60),bent.getPixel(at[0]+x,at[1]+60))<26)middle++;
             }
-            check(edge>75 && fringes>18 && middle>130,"edge bends with color separation while center stays readable");
+            check(edge>75 && fringes>18 && middle>130,"edge="+edge+", fringes="+fringes+", middle="+middle);
             runOnMainSync(() -> { phase[0]=5; under.invalidate(); pane.invalidate(); });
             android.graphics.Bitmap shifted=screenshot();
             int moved=0;
