@@ -13,11 +13,9 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.EditText;
 import android.widget.TextView;
 
-import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Real Android smoke: use the actual chooser, inspect actual view resources, never restart the process. */
@@ -65,11 +63,7 @@ public final class ThemeSmoke extends Instrumentation {
             Activity last = initial;
             for (int i = 0; i < LABELS.length; i++) {
                 final Activity active = last;
-                runOnMainSync(() -> {
-                    TextView theme = named(active.getWindow().getDecorView(), "主题");
-                    check(theme != null && theme.performClick(), "open actual theme picker");
-                });
-                choose(LABELS[i]);
+                choose(active, LABELS[i]);
                 final Activity next = awaitActivity(last);
                 final int index = i;
                 runOnMainSync(() -> {
@@ -118,23 +112,28 @@ public final class ThemeSmoke extends Instrumentation {
         throw new AssertionError("screen did not refresh after choosing theme");
     }
 
-    private void choose(String label) {
-        long until=SystemClock.uptimeMillis()+8000;
-        while(SystemClock.uptimeMillis()<until){
-            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
-            if(root!=null){
-                List<AccessibilityNodeInfo> rows=root.findAccessibilityNodeInfosByText(label);
-                for(AccessibilityNodeInfo n:rows){
-                    if (n.getText() == null || !label.contentEquals(n.getText())) continue;
-                    AccessibilityNodeInfo row=n;
-                    for(int i=0;row!=null && i<4;i++,row=row.getParent()){
-                        if(row.isClickable() && row.performAction(AccessibilityNodeInfo.ACTION_CLICK))return;
+    private void choose(Activity activity, String label) {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        runOnMainSync(() -> {
+            try {
+                TextView theme = named(activity.getWindow().getDecorView(),"主题");
+                check(theme != null && theme.performClick(),"open actual theme picker");
+                java.lang.reflect.Field f=activity.getClass().getDeclaredField("themeChooser");
+                f.setAccessible(true);
+                android.app.AlertDialog dialog=(android.app.AlertDialog)f.get(activity);
+                check(dialog != null && dialog.isShowing(),"actual dialog is showing");
+                android.widget.ListView choices=dialog.getListView();
+                for(int i=0;i<choices.getAdapter().getCount();i++){
+                    if (label.equals(String.valueOf(choices.getAdapter().getItem(i)))) {
+                        View row=choices.getAdapter().getView(i,null,choices);
+                        check(choices.performItemClick(row,i,choices.getAdapter().getItemId(i)),"select actual dialog item");
+                        return;
                     }
                 }
-            }
-            SystemClock.sleep(120);
-        }
-        throw new AssertionError("theme choice not available: "+label);
+                throw new AssertionError("theme not found: "+label);
+            } catch(Throwable problem) { failure.set(problem); }
+        });
+        if(failure.get()!=null) throw new AssertionError("theme chooser interaction",failure.get());
     }
     private static void check(boolean condition,String name){if(!condition)throw new AssertionError(name);}
     private static TextView named(View v,String label){

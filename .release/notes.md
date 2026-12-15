@@ -1,6 +1,6 @@
 ## 清木图传 v0.7.2
-- 修复选择主题后必须退出再打开才完整生效。换主题后自动刷新界面，保留当前页、筛选及未保存的相机连接输入。
-- 新增仓库开发日志 [CHANGELOG.md](https://github.com/tsingmuchoy/qingmu-tuchuan/blob/v0.7.2/CHANGELOG.md)，记录改动原因、代码入口与验证方法，方便接手。
-- 已通过 Android 8.1 / Android 13 模拟器的真实主题菜单切换回归。保持原包名和签名，可覆盖安装；物理相机未参与本轮验证。
+- 修复切换主题之后需要退出重开的问题。主题自动刷新，当前页、照片筛选及未保存的连接输入保持不变。
+- 新增 [开发日志](https://github.com/tsingmuchoy/qingmu-tuchuan/blob/v0.7.2/CHANGELOG.md)，记录修复原因、源码入口和验证。
+- Android 8.1 和 Android 13 模拟器实际切换四套主题，通过后发布。保持原包名和签名，无需卸载。物理相机未参与本轮验证。
 
-APK SHA-256: `edb36f5b2ae4c3050c692efe876da18d07eeb419f54f44c15919536315ecf3b2`
+APK SHA-256: `0b904b725844c3f34288e9c9f99a1184e6d132316e4dd9b773e0f75bcac40932`

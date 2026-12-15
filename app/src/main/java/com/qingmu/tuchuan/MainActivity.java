@@ -402,6 +402,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         uiClosed = true;
+        if (themeChooser != null) themeChooser.dismiss();
+        bg.shutdown();
+        infoExec.shutdown();
+        if (thumbCache != null) thumbCache.close();
         connectionFlow.cancel();
         galleryFlow.cancel();
         pollHandler.removeCallbacks(pollTick);
@@ -592,6 +596,7 @@ public class MainActivity extends Activity {
     private ThemeHandoff themeHandoff;
     private ScrollView connectionScroll;
     private boolean changingTheme;
+    private android.app.AlertDialog themeChooser;
 
     private ThemeHandoff captureThemeHandoff() {
         ThemeHandoff out = new ThemeHandoff();
@@ -638,12 +643,15 @@ public class MainActivity extends Activity {
 
     private void showThemeChooser() {
         final String old = Ui.chosen(this);
-        new android.app.AlertDialog.Builder(this).setTitle("界面主题")
+        if (themeChooser != null && themeChooser.isShowing()) return;
+        themeChooser = new android.app.AlertDialog.Builder(this).setTitle("界面主题")
                 .setSingleChoiceItems(Ui.THEME_NAMES, Ui.themeIndex(old), (dialog, which) -> {
                     dialog.dismiss();
                     applyThemeChoice(Ui.THEME_IDS[which]);
                 })
-                .setNegativeButton("取消", null).show();
+                .setNegativeButton("取消", null).create();
+        themeChooser.setOnDismissListener(dialog -> themeChooser = null);
+        themeChooser.show();
     }
 
     private void applyThemeChoice(String next) {

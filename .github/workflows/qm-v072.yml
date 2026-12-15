@@ -7,7 +7,7 @@ permissions:
   contents: read
 concurrency:
   group: qingmu-v072
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   theme_smoke:
     if: github.repository == 'tsingmuchoy/qingmu-tuchuan'
@@ -20,13 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 28b695f49902ac924f4cc51f6082ee10e0530098
+          ref: ec3b263afa331fb7d1dacd6f6325ef5409e4173b
           persist-credentials: false
       - name: Prepare Android SDK and emulator
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^{tree})" = 'd70de1b707104c14ea98d517d2d6a59459791b8c'
+          test "$(git rev-parse HEAD^{tree})" = '5edebc527e5c5e99f75db52ec17edfd5c69cfd2f'
           sudo install -m 0644 /dev/null /etc/udev/rules.d/99-kvm4all.rules
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -65,10 +65,10 @@ jobs:
           set -euo pipefail
           export GH_REPO="$GITHUB_REPOSITORY"
           tag=v0.7.2
-          target=28b695f49902ac924f4cc51f6082ee10e0530098
-          expected=edb36f5b2ae4c3050c692efe876da18d07eeb419f54f44c15919536315ecf3b2
+          target=ec3b263afa331fb7d1dacd6f6325ef5409e4173b
+          expected=0b904b725844c3f34288e9c9f99a1184e6d132316e4dd9b773e0f75bcac40932
           apk=.release/qingmu-tuchuan-v0.7.2.apk
-          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = 'd70de1b707104c14ea98d517d2d6a59459791b8c'
+          test "$(gh api "repos/$GH_REPO/git/commits/$target" --jq .tree.sha)" = '5edebc527e5c5e99f75db52ec17edfd5c69cfd2f'
           test "$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)" = '9d5a8129eeb2eb287750d0abfbcdc03bf0af9ec7'
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = v0.7.1
           if gh release view "$tag" --json id >/dev/null 2>&1; then exit 1; fi
